@@ -107,6 +107,7 @@ async def submit(client, target, spec, *, message_id, actor, descriptor=None, op
             },
         },
     )
+    started_at_ms = now_ms()
     saved = {
         "version": 1,
         "run_id": start.message_id,
@@ -114,7 +115,8 @@ async def submit(client, target, spec, *, message_id, actor, descriptor=None, op
         "start_input_ref": plain(start),
         "caller_target": plain(target),
         "definition_ref": plain(start),
-        "created_at_ms": now_ms(),
+        "created_at_ms": started_at_ms,
+        "attempt_started_at_ms": started_at_ms,
         "status": "running",
         "cancel_by": None,
         "result": None,
@@ -1153,6 +1155,7 @@ async def _prepare_explicit(worker, ctx, saved, origin, options, *, requeue_ids:
                 continuation=continuation,
                 execution_revision=revision,
                 definition_ref=plain(origin.ref),
+                attempt_started_at_ms=now_ms(),
                 status="running",
                 cancel_by=None,
                 aggregate_delivered=False,
@@ -1321,8 +1324,9 @@ async def _execute_driver_graph(
     stopped = asyncio.create_task(ctx.stop.wait())
     aborted_early = False
     try:
+        attempt_started_at_ms = saved.get("attempt_started_at_ms") or saved["created_at_ms"]
         remaining = (
-            max(0, spec.timeout_s - (now_ms() - saved["created_at_ms"]) / 1000)
+            max(0, spec.timeout_s - (now_ms() - attempt_started_at_ms) / 1000)
             if spec.timeout_s else None
         )
         done, _ = await asyncio.wait(
@@ -1641,8 +1645,6 @@ async def resume_run(client, target, *, node_id, message, message_id, actor):
         budget.commit((saved.get("result") or {}).get("usage") or {})
         if not budget.can_spawn():
             raise RuntimeRequestError("budget_exceeded", "The cumulative workflow budget is exhausted.")
-    if spec.timeout_s and now_ms() - saved["created_at_ms"] >= spec.timeout_s * 1000:
-        raise RuntimeRequestError("workflow_timeout")
     receipt = await client.send(
         target,
         {"workflow_resume": {"node_id": node_id, "message": message}},

@@ -5149,3 +5149,50 @@ async def test_stage2_r6_single_input_cancel_before_prepare_live_worker_runs_sec
             await rt2.aclose()
         await client.aclose()
         await rt1.aclose()
+
+
+async def test_resume_run_resets_timeout_window_after_original_timeout_elapsed(registry_store):
+    """Explicit resume_run on a completed workflow gets a fresh timeout_s window instead of
+    expiring against the historical created_at_ms of the original run."""
+    store, _ = registry_store
+
+    class EchoModel(Model):
+        async def complete(self, req, **kwargs):
+            last = req.messages[-1].get("content", "") if req.messages else ""
+            return LLMResponse(raw_text=f"ok:{last}")
+
+    runner = await RunningAgent(
+        store, EchoModel(), config=AgentLoopConfig(context_budget_tokens=10**9), capacity=4,
+    ).start()
+    try:
+        h = await runner.runtime.client.workflow(
+            runner.target,
+            {"name": "resume-timeout-wf", "timeout_s": 2, "root": leaf("style_scout")},
+            message_id="wf-rt-1",
+            actor=runner.actor,
+        )
+        res1 = await h.wait(deadline_ms=now_ms() + 10000)
+        assert res1.status == "completed" and "ok:" in res1.results["style_scout"].text
+
+        # Simulate resuming 10 minutes after the original run was created (well past timeout_s=2).
+        key = journal.run_key(h.input_ref.message_id)
+        saved = await journal.get(store, store._db, h.target.session_id, key)
+        assert saved is not None
+        saved["created_at_ms"] = now_ms() - 600_000
+        saved["attempt_started_at_ms"] = saved["created_at_ms"]
+        async with store._db.transaction() as tx:
+            await journal.put(store, tx, h.target.session_id, key, saved)
+
+        resumed = await h.resume(
+            node_id="style_scout", message="switch to kyoto washi palette", message_id="wf-rt-2",
+        )
+        res2 = await resumed.wait(deadline_ms=now_ms() + 10000)
+        assert res2.status == "completed", res2
+        assert "switch to kyoto washi palette" in res2.results["style_scout"].text
+
+        after = await journal.get(store, store._db, h.target.session_id, key)
+        assert after is not None
+        assert after["created_at_ms"] == saved["created_at_ms"]
+        assert after["attempt_started_at_ms"] > saved["created_at_ms"]
+    finally:
+        await runner.aclose()
