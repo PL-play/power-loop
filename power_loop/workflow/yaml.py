@@ -878,6 +878,7 @@ def compile_workflow_template(
     load_file: Callable[[str, str], str | None],
     read_workspace: Callable[[str], str | None] | None = None,
     output_mode: str = "file",
+    path: list[str] | tuple[str, ...] | None = None,
 ) -> WorkflowSpec:
     """``skill:<技能>/<路径>.yaml`` + args → WorkflowSpec（整图复用，不用抄模板）。
 
@@ -902,7 +903,455 @@ def compile_workflow_template(
             [f"模板 '{rel}' 在技能 '{skill}' 中不存在（或技能未发布/不对 agent 开放）。"]
         )
     return compile_workflow_document(raw, args, load_file=load_file,
-                                     read_workspace=read_workspace, where=ref, output_mode=output_mode)
+                                     read_workspace=read_workspace, where=ref,
+                                     output_mode=output_mode, path=path)
+
+
+# ── 原图预览（view）、路径解析（path）与按路径裁剪子图（subgraph pruning） ──────────
+
+
+_INPUT_REF_RE = re.compile(r"\$\{\{\s*inputs\.([A-Za-z_][\w-]*)\s*\}\}")
+
+
+def _parse_raw_yaml_doc(raw: str, where: str) -> dict[str, Any]:
+    try:
+        data = yaml.load(raw, Loader=_StrictLoader) or {}
+    except yaml.YAMLError as exc:
+        raise WorkflowYamlError([f"'{where}' 解析失败：{exc}"]) from exc
+    if not isinstance(data, dict):
+        raise WorkflowYamlError([f"'{where}' 顶层必须是对象。"])
+    if not isinstance(data.get("inputs", {}), dict):
+        raise WorkflowYamlError([f"'{where}' 顶层 inputs 必须是对象。"])
+    raw_jobs = data.get("jobs")
+    if not isinstance(raw_jobs, dict) or not raw_jobs:
+        raise WorkflowYamlError([f"'{where}' 缺 jobs:（至少要有一个 job）。"])
+    return data
+
+
+def _scan_used_inputs(obj: Any) -> set[str]:
+    found: set[str] = set()
+    if isinstance(obj, str):
+        found.update(_INPUT_REF_RE.findall(obj))
+    elif isinstance(obj, dict):
+        for v in obj.values():
+            found.update(_scan_used_inputs(v))
+    elif isinstance(obj, list):
+        for v in obj:
+            found.update(_scan_used_inputs(v))
+    return found
+
+
+def _extract_graph_model(data: dict[str, Any], *, where: str = "workflow") -> dict[str, Any]:
+    """Static O(V+E) graph extraction from a parsed YAML workflow document."""
+    raw_jobs = data.get("jobs") or {}
+    raw_loops = data.get("loops") if isinstance(data.get("loops"), dict) else {}
+
+    loops: dict[str, list[str]] = {}
+    loop_owner: dict[str, str] = {}
+    for lid, spec in raw_loops.items():
+        if not isinstance(spec, dict):
+            continue
+        body = spec.get("jobs")
+        if isinstance(body, list):
+            members = [str(x) for x in body if isinstance(x, str) and x in raw_jobs]
+            if members:
+                loops[str(lid)] = members
+                for m in members:
+                    loop_owner[m] = str(lid)
+
+    fallback_jobs: set[str] = set()
+    fallback_of: dict[str, str] = {}
+    for jid, spec in raw_jobs.items():
+        if isinstance(spec, dict) and spec.get("fallback"):
+            fb = str(spec["fallback"]).strip()
+            if fb in raw_jobs:
+                fallback_jobs.add(fb)
+                fallback_of[str(jid)] = fb
+
+    dag_ids = [str(jid) for jid in raw_jobs if str(jid) not in fallback_jobs]
+    dag_set = set(dag_ids)
+
+    needs_map: dict[str, list[str]] = {}
+    raw_needs_map: dict[str, list[str]] = {}
+    next_map: dict[str, list[str]] = {jid: [] for jid in dag_ids}
+    nodes_meta: dict[str, dict[str, Any]] = {}
+
+    for jid in dag_ids:
+        spec = raw_jobs.get(jid) if isinstance(raw_jobs.get(jid), dict) else {}
+        nr = spec.get("needs") or []
+        if isinstance(nr, str):
+            nr = [nr]
+        raw_deps = [str(n) for n in nr if isinstance(n, str)]
+        raw_needs_map[jid] = raw_deps
+        # Expand loop IDs referenced in needs into concrete body jobs for DAG analysis.
+        expanded: list[str] = []
+        for dep in raw_deps:
+            if dep in loops:
+                for member in loops[dep]:
+                    if member in dag_set and member not in expanded:
+                        expanded.append(member)
+            elif dep in dag_set and dep not in expanded:
+                expanded.append(dep)
+        needs_map[jid] = expanded
+        for dep in expanded:
+            if jid not in next_map[dep]:
+                next_map[dep].append(jid)
+        out_f = str(spec.get("output-file") or "").strip() or output_path(jid)
+        nodes_meta[jid] = {
+            "id": jid,
+            "name": str(spec.get("name") or jid),
+            "needs": expanded,
+            "raw_needs": raw_deps,
+            "output_file": out_f,
+            "loop_id": loop_owner.get(jid),
+            "fallback": fallback_of.get(jid),
+            "has_matrix": isinstance(spec.get("strategy"), dict) and "matrix" in spec.get("strategy", {}),
+            "has_if": spec.get("if") is not None,
+            "used_inputs": sorted(_scan_used_inputs(spec)),
+        }
+
+    # Topological layering (Kahn)
+    pending = {jid: set(needs_map[jid]) for jid in dag_ids}
+    layers: list[list[str]] = []
+    done: set[str] = set()
+    while pending:
+        ready = sorted(jid for jid, deps in pending.items() if not (deps - done))
+        if not ready:
+            stuck = "、".join(sorted(pending))
+            raise WorkflowYamlError([f"'{where}' 的 needs 存在环依赖：{stuck}"])
+        layers.append(ready)
+        done.update(ready)
+        for jid in ready:
+            pending.pop(jid)
+
+    topo_order = [jid for layer in layers for jid in layer]
+    roots = sorted(jid for jid in dag_ids if not needs_map[jid])
+    sinks = sorted(jid for jid in dag_ids if not next_map[jid])
+    edges = [f"{dep} -> {jid}" for jid in topo_order for dep in needs_map[jid]]
+
+    declared_inputs = dict(data.get("inputs") or {})
+    req_inputs = [str(k) for k, v in declared_inputs.items() if v is None]
+    opt_inputs = {str(k): v for k, v in declared_inputs.items() if v is not None}
+
+    return {
+        "name": str(data.get("name") or where),
+        "where": where,
+        "inputs": {"required": req_inputs, "optional": opt_inputs},
+        "dag_ids": dag_ids,
+        "topo_order": topo_order,
+        "needs_map": needs_map,
+        "next_map": next_map,
+        "nodes_meta": nodes_meta,
+        "layers": layers,
+        "roots": roots,
+        "sinks": sinks,
+        "edges": edges,
+        "loops": loops,
+        "loop_owner": loop_owner,
+        "fallback_of": fallback_of,
+        "fallback_jobs": fallback_jobs,
+    }
+
+
+def _ancestors_closure(g: dict[str, Any], targets: list[str]) -> list[str]:
+    """Minimal upstream dependency closure (including full loop bodies) in topological order."""
+    visited: set[str] = set()
+    stack = list(targets)
+    while stack:
+        cur = stack.pop()
+        if cur in visited or cur not in g["needs_map"]:
+            continue
+        visited.add(cur)
+        lid = g["loop_owner"].get(cur)
+        if lid:
+            for m in g["loops"].get(lid, []):
+                if m not in visited:
+                    stack.append(m)
+        for dep in g["needs_map"][cur]:
+            if dep not in visited:
+                stack.append(dep)
+    return [jid for jid in g["topo_order"] if jid in visited]
+
+
+def inspect_workflow_yaml(
+    raw: str,
+    *,
+    where: str = "workflow",
+    max_enum_nodes: int = 12,
+    max_enum_paths: int = 20,
+) -> dict[str, Any]:
+    """O(V+E) preview of a workflow YAML graph (nodes, edges, layers, inputs, bounded sample paths)."""
+    data = _parse_raw_yaml_doc(raw, where)
+    g = _extract_graph_model(data, where=where)
+
+    nodes_out = []
+    for jid in g["topo_order"]:
+        m = g["nodes_meta"][jid]
+        item: dict[str, Any] = {
+            "id": m["id"],
+            "name": m["name"],
+            "needs": m["needs"],
+            "next": sorted(g["next_map"][jid]),
+            "output_file": m["output_file"],
+        }
+        if m["loop_id"]:
+            item["loop_id"] = m["loop_id"]
+        if m["fallback"]:
+            item["fallback"] = m["fallback"]
+        if m["has_matrix"]:
+            item["has_matrix"] = True
+        if m["has_if"]:
+            item["has_if"] = True
+        nodes_out.append(item)
+
+    executable_paths: list[list[str]] = []
+    truncated = False
+    if len(g["dag_ids"]) <= max_enum_nodes:
+        seen_paths: set[tuple[str, ...]] = set()
+        for jid in g["topo_order"]:
+            closure = _ancestors_closure(g, [jid])
+            key = tuple(closure)
+            if key not in seen_paths:
+                seen_paths.add(key)
+                if len(executable_paths) >= max_enum_paths:
+                    truncated = True
+                    break
+                executable_paths.append(closure)
+    else:
+        truncated = True
+
+    out: dict[str, Any] = {
+        "name": g["name"],
+        "where": where,
+        "inputs": g["inputs"],
+        "node_count": len(g["dag_ids"]),
+        "nodes": nodes_out,
+        "edges": g["edges"],
+        "layers": g["layers"],
+        "roots": g["roots"],
+        "sinks": g["sinks"],
+    }
+    if g["loops"]:
+        out["loops"] = g["loops"]
+    if not truncated:
+        out["executable_paths"] = executable_paths
+    else:
+        out["executable_paths_omitted"] = (
+            f"图规模超过预览上限（节点≤{max_enum_nodes} 且条目≤{max_enum_paths}）；"
+            "请用 action='path' 传入 to_node 或 path=[...] 定向查询可执行路径。"
+        )
+    return out
+
+
+def _validate_and_resolve_selection(
+    g: dict[str, Any], raw_path: Any
+) -> tuple[list[str], list[str], list[str]]:
+    """Validate an explicit node list against DAG dependency & loop closure.
+
+    Returns ``(ordered_nodes, problems, suggested_path)``.
+    """
+    problems: list[str] = []
+    if isinstance(raw_path, str):
+        items = [s.strip() for s in raw_path.split(",") if s.strip()]
+    elif isinstance(raw_path, (list, tuple)):
+        items = []
+        for x in raw_path:
+            if not isinstance(x, str) or not x.strip():
+                problems.append("path 里的节点 ID 必须是非空字符串。")
+                continue
+            items.append(x.strip())
+    else:
+        return [], ["path 必须是非空节点 ID 数组（如 ['ref_extractor', 'token_lab']）。"], []
+
+    if not items and not problems:
+        return [], ["path 不能为空，请至少指定一个节点 ID。"], []
+
+    known_dag = set(g["dag_ids"])
+    selected: list[str] = []
+    for item in items:
+        if item in g["loops"]:
+            for member in g["loops"][item]:
+                if member not in selected:
+                    selected.append(member)
+        elif item in known_dag:
+            if item not in selected:
+                selected.append(item)
+        elif item in g["fallback_jobs"]:
+            problems.append(f"'{item}' 是 fallback 兜底节点，不能单独写进 path（选中主节点时会自动保留）。")
+        else:
+            avail = "、".join(g["topo_order"])
+            problems.append(f"节点 '{item}' 不存在。原图可用节点：{avail}")
+
+    if problems:
+        return [], problems, []
+
+    sel_set = set(selected)
+    # Loop integrity check
+    for lid, members in g["loops"].items():
+        in_sel = [m for m in members if m in sel_set]
+        if in_sel and len(in_sel) < len(members):
+            missing = [m for m in members if m not in sel_set]
+            problems.append(
+                f"不能把循环 '{lid}' 切碎：已选 {in_sel}，缺少同环节点 {missing}。"
+            )
+
+    # Strict upstream dependency closure check
+    for jid in selected:
+        missing_deps = [dep for dep in g["needs_map"][jid] if dep not in sel_set]
+        if missing_deps:
+            problems.append(
+                f"节点 '{jid}' 依赖前置节点 {missing_deps}，但它们不在 path 中。"
+            )
+
+    suggested = _ancestors_closure(g, selected)
+    if problems:
+        problems.append(f"建议改传完整合法路径：path={suggested}")
+        return [], problems, suggested
+
+    ordered = [jid for jid in g["topo_order"] if jid in sel_set]
+    return ordered, [], ordered
+
+
+def resolve_workflow_path(
+    raw: str,
+    *,
+    from_node: str | None = None,
+    to_node: str | None = None,
+    path: list[str] | tuple[str, ...] | str | None = None,
+    where: str = "workflow",
+) -> dict[str, Any]:
+    """Query or validate an executable path / subgraph on a workflow YAML without running it."""
+    data = _parse_raw_yaml_doc(raw, where)
+    g = _extract_graph_model(data, where=where)
+    known_dag = set(g["dag_ids"])
+    avail = "、".join(g["topo_order"])
+
+    notes: list[str] = []
+    if path is not None:
+        ordered, problems, suggested = _validate_and_resolve_selection(g, path)
+        if problems:
+            return {
+                "valid": False,
+                "where": where,
+                "problems": problems,
+                "suggested_path": suggested,
+            }
+    elif to_node:
+        target = str(to_node).strip()
+        targets = g["loops"][target] if target in g["loops"] else [target]
+        unknown = [t for t in targets if t not in known_dag]
+        if unknown:
+            return {
+                "valid": False,
+                "where": where,
+                "problems": [f"终点节点 '{to_node}' 不存在。原图可用节点：{avail}"],
+            }
+        ordered = _ancestors_closure(g, targets)
+        if from_node:
+            src = str(from_node).strip()
+            src_nodes = g["loops"][src] if src in g["loops"] else [src]
+            if any(s not in known_dag for s in src_nodes):
+                return {
+                    "valid": False,
+                    "where": where,
+                    "problems": [f"起点节点 '{from_node}' 不存在。原图可用节点：{avail}"],
+                }
+            if not any(s in ordered for s in src_nodes):
+                return {
+                    "valid": False,
+                    "where": where,
+                    "problems": [f"从 '{from_node}' 无法到达 '{to_node}'（原图不存在这条有向路径）。"],
+                }
+            # Note if executing to_node strictly requires extra roots beyond from_node
+            src_roots = [r for r in g["roots"] if r in ordered and r not in src_nodes]
+            if src_roots:
+                notes.append(
+                    f"为保证前置依赖闭合，除 '{from_node}' 外还需包含并行前置节点：{src_roots}。"
+                )
+    elif from_node:
+        src = str(from_node).strip()
+        src_nodes = g["loops"][src] if src in g["loops"] else [src]
+        if any(s not in known_dag for s in src_nodes):
+            return {
+                "valid": False,
+                "where": where,
+                "problems": [f"起点节点 '{from_node}' 不存在。原图可用节点：{avail}"],
+            }
+        # Collect reachable downstream nodes, then close upstream so it's directly executable
+        reach: set[str] = set()
+        stack = list(src_nodes)
+        while stack:
+            cur = stack.pop()
+            if cur in reach:
+                continue
+            reach.add(cur)
+            for nxt in g["next_map"][cur]:
+                if nxt not in reach:
+                    stack.append(nxt)
+        ordered = _ancestors_closure(g, sorted(reach))
+        notes.append(f"已展开从 '{from_node}' 出发的可达下游并补齐必要前置依赖。")
+    else:
+        return {
+            "valid": False,
+            "where": where,
+            "problems": ["action='path' 需要提供 to_node、from_node 或 path=[节点ID,...] 中的至少一项。"],
+        }
+
+    sel_set = set(ordered)
+    sub_edges = [f"{dep} -> {jid}" for jid in ordered for dep in g["needs_map"][jid] if dep in sel_set]
+    sub_layers = [[jid for jid in layer if jid in sel_set] for layer in g["layers"]]
+    sub_layers = [layer for layer in sub_layers if layer]
+    used_inputs = set()
+    for jid in ordered:
+        used_inputs.update(g["nodes_meta"][jid]["used_inputs"])
+    req_inputs = [k for k in g["inputs"]["required"] if k in used_inputs]
+    outputs = [g["nodes_meta"][jid]["output_file"] for jid in ordered]
+
+    res: dict[str, Any] = {
+        "valid": True,
+        "where": where,
+        "path": ordered,
+        "edges": sub_edges,
+        "layers": sub_layers,
+        "outputs": outputs,
+        "required_inputs": req_inputs,
+    }
+    if notes:
+        res["notes"] = notes
+    return res
+
+
+def prune_workflow_data(
+    data: dict[str, Any], path: list[str] | tuple[str, ...] | str, *, where: str = "workflow"
+) -> tuple[dict[str, Any], list[str]]:
+    """Prune a parsed YAML workflow dict to a validated executable path / subgraph."""
+    g = _extract_graph_model(data, where=where)
+    ordered, problems, _suggested = _validate_and_resolve_selection(g, path)
+    if problems:
+        raise WorkflowYamlError(problems)
+
+    keep_jobs = set(ordered)
+    for jid in ordered:
+        fb = g["fallback_of"].get(jid)
+        if fb:
+            keep_jobs.add(fb)
+
+    pruned = dict(data)
+    raw_jobs = data.get("jobs") or {}
+    pruned["jobs"] = {k: v for k, v in raw_jobs.items() if str(k) in keep_jobs}
+
+    if isinstance(data.get("loops"), dict):
+        kept_loops = {}
+        for lid, lspec in data["loops"].items():
+            members = g["loops"].get(str(lid), [])
+            if members and all(m in keep_jobs for m in members):
+                kept_loops[lid] = lspec
+        if kept_loops:
+            pruned["loops"] = kept_loops
+        else:
+            pruned.pop("loops", None)
+
+    return pruned, ordered
 
 
 def compile_workflow_document(
@@ -913,12 +1362,16 @@ def compile_workflow_document(
     read_workspace: Callable[[str], str | None] | None = None,
     where: str = "workflow",
     output_mode: str = "file",
+    path: list[str] | tuple[str, ...] | None = None,
 ) -> WorkflowSpec:
     """一份 workflow YAML 文档（技能库模板 或 工作区文件）+ args → WorkflowSpec。
 
     两种来源走**同一条**参数合并路：`inputs` 里值为空 = 必填参数（args 必须给），有值 = 默认值。
     为什么必填要空着：模板里写占位文本（「（用户需求原话）」）当默认值，忘传就会拿占位文本
     当真需求跑完整轮——最贵的一种静默失败。空值让它在编译期就炸。
+
+    当提供 ``path``（原图节点 ID 列表）时，先按严格前置依赖闭合校验并裁剪原图 ``jobs``，
+    仅编译并执行该合法路径/子图；未被保留节点引用的必填参数不强求调用方提供。
     """
     problems: list[str] = []
     try:
@@ -927,6 +1380,12 @@ def compile_workflow_document(
         raise WorkflowYamlError([f"'{where}' 解析失败：{exc}"]) from exc
     if not isinstance(data, dict) or not isinstance(data.get("inputs", {}), dict):
         raise WorkflowYamlError([f"'{where}' 顶层必须是对象，且 inputs 是对象。"])
+
+    selected_path: list[str] | None = None
+    used_by_kept: set[str] | None = None
+    if path is not None:
+        data, selected_path = prune_workflow_data(data, path, where=where)
+        used_by_kept = _scan_used_inputs(data.get("jobs")) | _scan_used_inputs(data.get("loops"))
 
     declared = dict(data.get("inputs") or {})
     supplied = dict(args or {})
@@ -940,17 +1399,29 @@ def compile_workflow_document(
         if key in supplied and supplied[key] is not None:
             merged[key] = supplied[key]
         elif default is None:
-            problems.append(
-                f"'{where}' 缺必填参数 '{key}'——inputs 里它没有默认值，必须由 args 提供。"
-            )
+            if used_by_kept is not None and str(key) not in used_by_kept:
+                merged[key] = ""
+            else:
+                problems.append(
+                    f"'{where}' 缺必填参数 '{key}'——inputs 里它没有默认值，必须由 args 提供。"
+                )
         else:
             merged[key] = default
     if problems:
         raise WorkflowYamlError(problems)
 
     data["inputs"] = merged
-    return compile_workflow_yaml(yaml.safe_dump(data, allow_unicode=True, sort_keys=False),
-                                 load_file=load_file, read_workspace=read_workspace, output_mode=output_mode)
+    spec = compile_workflow_yaml(
+        yaml.safe_dump(data, allow_unicode=True, sort_keys=False),
+        load_file=load_file,
+        read_workspace=read_workspace,
+        output_mode=output_mode,
+    )
+    if selected_path is not None:
+        meta = dict(spec.metadata or {})
+        meta["workflow_path"] = list(selected_path)
+        spec = WorkflowSpec.from_json({**spec.to_dict(), "metadata": meta})
+    return spec
 
 
 def compile_workflow_yaml(

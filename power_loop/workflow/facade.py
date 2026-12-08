@@ -39,7 +39,7 @@ from .spec import (
 )
 
 log = logging.getLogger(__name__)
-_ACTIONS = ("help", "validate", "create", "status", "list", "cancel", "leaves", "logs", "send")
+_ACTIONS = ("help", "view", "path", "validate", "create", "status", "list", "cancel", "leaves", "logs", "send")
 _MAX_FILE_BYTES = 1024 * 1024
 
 
@@ -62,6 +62,9 @@ class WorkflowToolPorts:
     """
 
     load_spec: Callable[..., Any] | None = None
+    # Optional raw YAML loader load_raw(ref) -> str (used by action="view" / action="path").
+    # Defaults to reading workspace YAML files when None.
+    load_raw: Callable[[str], Any] | None = None
     spec_transform: Callable[[WorkflowSpec], WorkflowSpec] | None = None
     allowed_tools_factory: Callable[..., Any] | None = None
     on_compiled: Callable[..., Any] | None = None
@@ -127,10 +130,42 @@ def _read_workspace(ref):
     return raw.decode("utf-8")
 
 
-def _load_workspace_spec(ref, args):
+def _load_workspace_spec(ref, args, *, path=None):
     if not isinstance(ref, str) or not ref.endswith((".yaml", ".yml")):
         raise WorkflowToolInputError("workflow_yaml_file_required")
-    return WorkflowSpec.from_yaml(_read_workspace(ref), args=args, read_workspace=_read_workspace)
+    return WorkflowSpec.from_yaml(
+        _read_workspace(ref), args=args, read_workspace=_read_workspace, path=path
+    )
+
+
+def _normalize_path_arg(raw_path: Any) -> list[str] | None:
+    if raw_path is None:
+        return None
+    if isinstance(raw_path, str):
+        items = [s.strip() for s in raw_path.split(",") if s.strip()]
+    elif isinstance(raw_path, list):
+        items = []
+        for x in raw_path:
+            if not isinstance(x, str) or not x.strip():
+                raise WorkflowToolInputError("invalid_workflow_path")
+            items.append(x.strip())
+    else:
+        raise WorkflowToolInputError("invalid_workflow_path")
+    if not items:
+        raise WorkflowToolInputError("invalid_workflow_path")
+    return items
+
+
+def _call_load_spec(loader: Callable[..., Any], ref: str, args: dict[str, Any], path: list[str] | None):
+    if path is None:
+        return loader(ref, args)
+    sig = inspect.signature(loader)
+    accepts_path = "path" in sig.parameters or any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+    )
+    if not accepts_path:
+        raise WorkflowToolInputError("workflow_path_unsupported_by_loader")
+    return loader(ref, args, path=path)
 
 
 def _apply_leaf_system_prompt_prefix(node: WorkflowNode, prefix: str) -> WorkflowNode:
@@ -175,7 +210,7 @@ async def prepare_workflow(
 ) -> PreparedWorkflow:
     """Freeze inputs, compile and apply the same policy for create/validate."""
     options = copy.deepcopy(dict(arguments))
-    if set(options) - {"spec", "file", "args", "input", "note"}:
+    if set(options) - {"spec", "file", "args", "input", "note", "path"}:
         raise WorkflowToolInputError("invalid_workflow_parameters")
     raw_note = options.get("note")
     if raw_note is not None and not isinstance(raw_note, str):
@@ -183,6 +218,7 @@ async def prepare_workflow(
     note = raw_note.strip() if isinstance(raw_note, str) and raw_note.strip() else None
     if enforce_note and note is None:
         raise WorkflowToolInputError("workflow_note_required")
+    path = _normalize_path_arg(options.get("path"))
     # Capture before a host loader can await; when inherit_parent_tools=True (lazy default),
     # never let a host whitelist accidentally widen the actual calling send's effective tools.
     ambient = get_effective_tools() if ports.inherit_parent_tools else None
@@ -197,11 +233,13 @@ async def prepare_workflow(
         raise WorkflowToolInputError("workflow_args_must_be_object")
     if has_spec and args is not None:
         raise WorkflowToolInputError("workflow_args_require_file")
+    if has_spec and path is not None:
+        raise WorkflowToolInputError("workflow_path_requires_file")
     if has_file:
         ref = options["file"]
         if not isinstance(ref, str) or not ref.strip():
             raise WorkflowToolInputError("workflow_file_required")
-        payload = (ports.load_spec or _load_workspace_spec)(ref, args or {})
+        payload = _call_load_spec(ports.load_spec or _load_workspace_spec, ref, args or {}, path)
         if inspect.isawaitable(payload):
             payload = await payload
     else:
@@ -303,6 +341,8 @@ async def submit_workflow(arguments: Mapping[str, Any], ports: WorkflowToolPorts
     }
     if prepared.note is not None:
         receipt["note"] = prepared.note
+    if isinstance(prepared.spec.metadata, dict) and prepared.spec.metadata.get("workflow_path"):
+        receipt["path"] = list(prepared.spec.metadata["workflow_path"])
 
     accepted = WorkflowAdmission(
         WorkflowSpec.from_json(copy.deepcopy(prepared.spec.to_dict())), handle, copy.deepcopy(receipt)
@@ -318,6 +358,13 @@ def workflow_tool_definition(*, allow_inline_spec=True, description_suffix=""):
         "action": {"type": "string", "enum": list(_ACTIONS)},
         "file": {"type": "string"},
         "args": {"type": "object"},
+        "path": {
+            "type": "array",
+            "items": {"type": "string"},
+            "description": "Optional node IDs selecting a valid dependency-closed path/subgraph on the YAML graph (for create/validate/path).",
+        },
+        "from_node": {"type": "string", "description": "Optional start node ID for action='path'."},
+        "to_node": {"type": "string", "description": "Optional target node ID for action='path'."},
         "input": {"type": "string"},
         "run_id": {"type": "string"},
         "node": {"type": "string"},
@@ -554,6 +601,32 @@ async def run_workflow_tool(arguments=None, *, ports=None, **kwargs):
             # The public submission boundary performs the same role check.
             return _dump((await submit_workflow(options, ports)).receipt)
         await require_orchestration(loop, "workflow", sid=sid)
+        if action in ("view", "path"):
+            from .yaml import WorkflowYamlError, inspect_workflow_yaml, resolve_workflow_path
+
+            ref = options.get("file")
+            if not isinstance(ref, str) or not ref.strip():
+                raise WorkflowToolInputError("workflow_file_required")
+            raw_loader = ports.load_raw or _read_workspace
+            raw_yaml = raw_loader(ref.strip())
+            if inspect.isawaitable(raw_yaml):
+                raw_yaml = await raw_yaml
+            if not isinstance(raw_yaml, str) or not raw_yaml.strip():
+                raise WorkflowToolInputError("workflow_file_not_found")
+            try:
+                if action == "view":
+                    return _dump(inspect_workflow_yaml(raw_yaml, where=ref.strip()))
+                return _dump(
+                    resolve_workflow_path(
+                        raw_yaml,
+                        from_node=options.get("from_node"),
+                        to_node=options.get("to_node"),
+                        path=options.get("path"),
+                        where=ref.strip(),
+                    )
+                )
+            except WorkflowYamlError as exc:
+                return _dump({"error": {"code": "workflow_yaml_error", "problems": list(exc.problems)}})
         if action == "validate":
             from .tool import _spec_summary
 

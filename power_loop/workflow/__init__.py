@@ -56,7 +56,18 @@ __all__ += [
     "submit_workflow",
     "workflow_runtime_tool",
     "resume_run",
+    "inspect_workflow_yaml",
+    "prune_workflow_data",
+    "resolve_workflow_path",
 ]
+
+
+def __getattr__(name: str):
+    if name in ("inspect_workflow_yaml", "prune_workflow_data", "resolve_workflow_path"):
+        from . import yaml as _wf_yaml
+
+        return getattr(_wf_yaml, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 __all__ += ["register_workflow_tools"]
