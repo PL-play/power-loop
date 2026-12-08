@@ -96,7 +96,12 @@ _DEFAULT_SUB_SYSTEM_PROMPT = (
 )
 
 
-async def _handle_spawn_agent(*, _require_note: bool = False, **kwargs: Any) -> str:
+async def _handle_spawn_agent(
+    *,
+    _require_note: bool = False,
+    _default_system_prompt_prefix: str | None = None,
+    **kwargs: Any,
+) -> str:
     loop = get_current_loop()
     if loop is None:
         return (
@@ -141,9 +146,15 @@ async def _handle_spawn_agent(*, _require_note: bool = False, **kwargs: Any) -> 
             return f"Error: output_schema 无效，子 agent 没有启动：{exc}"
 
     try:
+        prefix = (
+            _default_system_prompt_prefix.strip()
+            if isinstance(_default_system_prompt_prefix, str) and _default_system_prompt_prefix.strip()
+            else None
+        )
         spec = AgentSpec(
             name=str(kwargs.get("name") or "delegate"),
             system_prompt=str(kwargs.get("system_prompt") or _DEFAULT_SUB_SYSTEM_PROMPT),
+            system_prompt_prefix=prefix,
             tools=kwargs.get("tools"),
             max_rounds=int(kwargs.get("max_rounds") or DEFAULT_MAX_ROUNDS),
             output_schema=output_schema,
@@ -163,7 +174,13 @@ async def _handle_spawn_agent(*, _require_note: bool = False, **kwargs: Any) -> 
 # ── registration helpers ──────────────────────────────────────────────────
 
 
-def register_spawn_agent(registry, *, overwrite: bool = False, require_note: bool = False) -> None:
+def register_spawn_agent(
+    registry,
+    *,
+    overwrite: bool = False,
+    require_note: bool = False,
+    default_system_prompt_prefix: str | None = None,
+) -> None:
     """Register the spawn_agent tool on ``registry``.
 
     Usage::
@@ -177,6 +194,10 @@ def register_spawn_agent(registry, *, overwrite: bool = False, require_note: boo
     from power_loop.runtime.delegation import result_view
     from power_loop.runtime.tool_contracts import FunctionRuntimeTool, ToolDispatchPolicy, ToolRuntimeContract
 
+    if default_system_prompt_prefix is not None and not isinstance(default_system_prompt_prefix, str):
+        raise TypeError("default_system_prompt_prefix must be a str or None")
+    clean_prefix = default_system_prompt_prefix.strip() if default_system_prompt_prefix else None
+
     definition = SPAWN_AGENT_DEFINITION
     handler = _handle_spawn_agent
     if require_note:
@@ -184,10 +205,15 @@ def register_spawn_agent(registry, *, overwrite: bool = False, require_note: boo
         schema["required"] = ["note"]
         definition = replace(definition, input_schema=schema, required_params=("note",))
 
-        async def _handler_with_note(**kwargs: Any) -> str:
-            return await _handle_spawn_agent(_require_note=True, **kwargs)
+    if require_note or clean_prefix:
+        async def _configured_handler(**kwargs: Any) -> str:
+            return await _handle_spawn_agent(
+                _require_note=require_note,
+                _default_system_prompt_prefix=clean_prefix,
+                **kwargs,
+            )
 
-        handler = _handler_with_note
+        handler = _configured_handler
 
     registry.register(definition, FunctionRuntimeTool(
         handler, ToolRuntimeContract("sdk.subagent", background_allowed=False, allowed_roles=("main",)),

@@ -26,7 +26,17 @@ from power_loop.runtime.pricing import Free
 
 from .engine import in_workflow
 from .runner import WorkflowRunHandle
-from .spec import WorkflowSpec, WorkflowSpecError
+from .spec import (
+    AgentNode,
+    BranchNode,
+    ForeachNode,
+    LoopNode,
+    ParallelNode,
+    SequenceNode,
+    WorkflowNode,
+    WorkflowSpec,
+    WorkflowSpecError,
+)
 
 log = logging.getLogger(__name__)
 _ACTIONS = ("help", "validate", "create", "status", "list", "cancel", "leaves", "logs", "send")
@@ -63,6 +73,8 @@ class WorkflowToolPorts:
     inherit_parent_tools: bool = True
     # True enforces a non-empty `note` on create/send (retained in receipts/journal/projection).
     require_note: bool = False
+    # Optional fixed system-prompt prefix injected ahead of every AgentNode's system_prompt.
+    leaf_system_prompt_prefix: str | None = None
 
     def __post_init__(self):
         if type(self.allow_inline_spec) is not bool:
@@ -71,6 +83,8 @@ class WorkflowToolPorts:
             raise TypeError("inherit_parent_tools must be a bool")
         if type(self.require_note) is not bool:
             raise TypeError("require_note must be a bool")
+        if self.leaf_system_prompt_prefix is not None and not isinstance(self.leaf_system_prompt_prefix, str):
+            raise TypeError("leaf_system_prompt_prefix must be a str or None")
         value = self.observer_timeout_s
         if (
             isinstance(value, bool)
@@ -117,6 +131,40 @@ def _load_workspace_spec(ref, args):
     if not isinstance(ref, str) or not ref.endswith((".yaml", ".yml")):
         raise WorkflowToolInputError("workflow_yaml_file_required")
     return WorkflowSpec.from_yaml(_read_workspace(ref), args=args, read_workspace=_read_workspace)
+
+
+def _apply_leaf_system_prompt_prefix(node: WorkflowNode, prefix: str) -> WorkflowNode:
+    """Attach a host-configured fixed system-prompt prefix to every leaf AgentNode."""
+    from power_loop.runtime.spec import compose_system_prompt
+
+    if isinstance(node, AgentNode):
+        merged_prefix = (
+            compose_system_prompt(node.spec.system_prompt_prefix, prefix)
+            if node.spec.system_prompt_prefix and node.spec.system_prompt_prefix.strip()
+            else prefix
+        )
+        updated_spec = replace(node.spec, system_prompt_prefix=merged_prefix)
+        updated_fallback = (
+            _apply_leaf_system_prompt_prefix(node.fallback, prefix)
+            if node.fallback is not None
+            else None
+        )
+        return replace(node, spec=updated_spec, fallback=updated_fallback)
+    if isinstance(node, SequenceNode):
+        return replace(node, steps=tuple(_apply_leaf_system_prompt_prefix(s, prefix) for s in node.steps))
+    if isinstance(node, ParallelNode):
+        return replace(node, branches=tuple(_apply_leaf_system_prompt_prefix(b, prefix) for b in node.branches))
+    if isinstance(node, ForeachNode):
+        return replace(node, body=_apply_leaf_system_prompt_prefix(node.body, prefix))
+    if isinstance(node, LoopNode):
+        return replace(node, body=_apply_leaf_system_prompt_prefix(node.body, prefix))
+    if isinstance(node, BranchNode):
+        return replace(
+            node,
+            cases={k: _apply_leaf_system_prompt_prefix(v, prefix) for k, v in node.cases.items()},
+            default=_apply_leaf_system_prompt_prefix(node.default, prefix) if node.default is not None else None,
+        )
+    return node
 
 
 async def prepare_workflow(
@@ -172,6 +220,14 @@ async def prepare_workflow(
             raise WorkflowPolicyError(exc.problems) from exc
         if not isinstance(spec, WorkflowSpec):
             raise TypeError("spec_transform must return a WorkflowSpec")
+        spec = WorkflowSpec.from_json(copy.deepcopy(spec.to_dict()))
+    leaf_prefix = (
+        ports.leaf_system_prompt_prefix.strip()
+        if isinstance(ports.leaf_system_prompt_prefix, str) and ports.leaf_system_prompt_prefix.strip()
+        else None
+    )
+    if leaf_prefix is not None:
+        spec = replace(spec, root=_apply_leaf_system_prompt_prefix(spec.root, leaf_prefix))
         spec = WorkflowSpec.from_json(copy.deepcopy(spec.to_dict()))
     if ports.allowed_tools_factory is not None:
         allowed = ports.allowed_tools_factory(get_current_loop(), get_session_id())

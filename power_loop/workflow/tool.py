@@ -43,6 +43,10 @@ _AGENT_SPEC_FIELD_DOCS: dict[str, str] = {
     ),
     "lifecycle": "managed by the engine — do not set",
     "metadata": "managed by the engine — do not set",
+    "independent_tools": "managed by the host — do not set",
+    "skills": "optional list of skill names authorized for this leaf (managed by host/charter)",
+    "note": "optional concise memo describing the delegated work",
+    "system_prompt_prefix": "managed by the host — fixed prefix prepended ahead of system_prompt",
 }
 
 

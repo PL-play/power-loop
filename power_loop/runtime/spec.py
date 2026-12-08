@@ -36,11 +36,30 @@ SUBAGENT_EVENT_SOURCE = "subagent"
 __all__ = [
     "AgentSpec",
     "AgentSpecError",
+    "compose_system_prompt",
     "filtered_registry",
     "normalize_output_schema",
     "output_response_format",
     "run_agent_spec",
 ]
+
+
+def compose_system_prompt(system_prompt: str, prefix: str | None = None) -> str:
+    """Prepend a fixed host ``prefix`` ahead of ``system_prompt`` (idempotently).
+
+    Keeping the fixed prefix first preserves KV prompt-cache sharing across
+    subagents and workflow leaves while preventing caller-supplied role prompts
+    from dropping platform axioms.
+    """
+    body = str(system_prompt or "").strip()
+    pre = str(prefix or "").strip()
+    if not pre:
+        return body
+    if not body:
+        return pre
+    if body == pre or body.startswith(pre + "\n"):
+        return body
+    return f"{pre}\n\n{body}"
 
 
 class AgentSpecError(SpecValidationError):
@@ -83,6 +102,8 @@ class AgentSpec:
     skills: list[str] | None = None
     # Optional concise memo explaining the delegated work (preserved in receipts/projection).
     note: str | None = None
+    # Optional host-enforced fixed prefix prepended ahead of system_prompt in _child_config.
+    system_prompt_prefix: str | None = None
 
     # ── validation ────────────────────────────────────────────────────────
 
@@ -113,6 +134,8 @@ class AgentSpec:
                 raise AgentSpecError("AgentSpec.skills must be a list[str] or None")
         if self.note is not None and not isinstance(self.note, str):
             raise AgentSpecError("AgentSpec.note must be a string or None")
+        if self.system_prompt_prefix is not None and not isinstance(self.system_prompt_prefix, str):
+            raise AgentSpecError("AgentSpec.system_prompt_prefix must be a string or None")
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> AgentSpec:
@@ -247,7 +270,7 @@ def _child_config(spec: AgentSpec, parent_loop: Any) -> AgentLoopConfig:
     from power_loop.runtime.tool_context import active_engine
     context_policy = getattr(active_engine.get(), "config", getattr(parent_config, "tool_context", None))
     child_config = AgentLoopConfig(
-        system_prompt=spec.system_prompt,
+        system_prompt=compose_system_prompt(spec.system_prompt, spec.system_prompt_prefix),
         max_rounds=int(spec.max_rounds),
         # max_tokens=None → 跟父：子运行和父用的是同一个模型（model=None 时），
         # 父的预算容得下它的思考，子的也该容得下。
