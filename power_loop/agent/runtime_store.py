@@ -3469,6 +3469,16 @@ class RuntimeInputStore:
                 cancel_by=effective_cancel_by if effective_status == "cancelled" else None,
                 rounds=int(rounds or 0),
             )
+            _cfg = batch.descriptor.config
+            _delivery_note: str | None = None
+            _section = (
+                _cfg.get("workflow")
+                if deliver_res_kind == "workflow_result"
+                else _cfg.get("child_spec")
+            ) if hasattr(_cfg, "get") else None
+            _raw_child_note = _section.get("note") if hasattr(_section, "get") else None
+            if isinstance(_raw_child_note, str) and _raw_child_note.strip():
+                _delivery_note = _raw_child_note.strip()
             result_ref, delivery_error = await self._river_deliver_tx(
                 tx,
                 child_target=batch.target,
@@ -3481,6 +3491,7 @@ class RuntimeInputStore:
                 child_wake=child_wake,
                 activations=activations,
                 verify_source_item_id=verify_source_item_id,
+                note=_delivery_note,
                 _driver_events_out=_driver_events_out,
             )
             if delivery_error is not None and _undeliverable_out is not None:
@@ -3725,6 +3736,7 @@ class RuntimeInputStore:
         child_wake: int,
         activations: list[TargetRef] | None = None,
         verify_source_item_id: str | None = None,
+        note: str | None = None,
         _driver_events_out: list[tuple[str, str, dict[str, Any]]] | None = None,
     ) -> tuple[InputRef | None, str | None]:
         """Same-tx non-cascading River delivery (parent lifecycle IN ('open','suspended'))."""
@@ -3745,6 +3757,8 @@ class RuntimeInputStore:
             "send_index": result.send_index,
             "cancel_by": result.cancel_by,
         }
+        if note:
+            body["note"] = note
         content = canonical(body)
         meta = canonical({"accepted_protocol": PROTOCOL_VERSION})
         content_bytes = len(content.encode()) + len(meta.encode())

@@ -67,6 +67,7 @@ class WorkflowResult:
     #: 否则 continue_on_error 在宿主侧等于没开（DeepTalk design/170 §6）。
     tolerated: list[str] = field(default_factory=list)
     cancel_by: str | None = None
+    note: str | None = None
 
     @property
     def ok(self) -> bool:
@@ -89,7 +90,7 @@ class WorkflowResult:
         return "\n".join(lines)
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out = {
             "name": self.name,
             "status": self.status,
             "results": {k: v.to_dict() for k, v in self.results.items()},
@@ -99,6 +100,9 @@ class WorkflowResult:
             "tolerated": self.tolerated,
             "cancel_by": self.cancel_by,
         }
+        if self.note is not None:
+            out["note"] = self.note
+        return out
 
 
 def _oneline(text: str, limit: int = 160) -> str:

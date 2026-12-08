@@ -58,10 +58,19 @@ class WorkflowToolPorts:
     on_accepted: Callable[..., Any] | None = None
     allow_inline_spec: bool = True
     observer_timeout_s: float = 2.0
+    # True (default) clamps allowed_tools_factory against the parent send's effective tools.
+    # False allows host-configured independent leaf tool pools (completely decoupled from parent).
+    inherit_parent_tools: bool = True
+    # True enforces a non-empty `note` on create/send (retained in receipts/journal/projection).
+    require_note: bool = False
 
     def __post_init__(self):
         if type(self.allow_inline_spec) is not bool:
             raise TypeError("allow_inline_spec must be a bool")
+        if type(self.inherit_parent_tools) is not bool:
+            raise TypeError("inherit_parent_tools must be a bool")
+        if type(self.require_note) is not bool:
+            raise TypeError("require_note must be a bool")
         value = self.observer_timeout_s
         if (
             isinstance(value, bool)
@@ -76,6 +85,7 @@ class WorkflowToolPorts:
 class PreparedWorkflow:
     spec: WorkflowSpec
     allowed_tools: frozenset[str] | None
+    note: str | None = None
 
 
 @dataclass(frozen=True)
@@ -109,14 +119,25 @@ def _load_workspace_spec(ref, args):
     return WorkflowSpec.from_yaml(_read_workspace(ref), args=args, read_workspace=_read_workspace)
 
 
-async def prepare_workflow(arguments: Mapping[str, Any], ports: WorkflowToolPorts) -> PreparedWorkflow:
+async def prepare_workflow(
+    arguments: Mapping[str, Any],
+    ports: WorkflowToolPorts,
+    *,
+    enforce_note: bool = False,
+) -> PreparedWorkflow:
     """Freeze inputs, compile and apply the same policy for create/validate."""
     options = copy.deepcopy(dict(arguments))
-    if set(options) - {"spec", "file", "args", "input"}:
+    if set(options) - {"spec", "file", "args", "input", "note"}:
         raise WorkflowToolInputError("invalid_workflow_parameters")
-    # Capture before a host loader can await, and never let a host whitelist
-    # accidentally widen the actual calling send's effective capabilities.
-    ambient = get_effective_tools()
+    raw_note = options.get("note")
+    if raw_note is not None and not isinstance(raw_note, str):
+        raise WorkflowToolInputError("workflow_note_must_be_string")
+    note = raw_note.strip() if isinstance(raw_note, str) and raw_note.strip() else None
+    if (enforce_note or ports.require_note) and note is None:
+        raise WorkflowToolInputError("workflow_note_required")
+    # Capture before a host loader can await; when inherit_parent_tools=True (lazy default),
+    # never let a host whitelist accidentally widen the actual calling send's effective tools.
+    ambient = get_effective_tools() if ports.inherit_parent_tools else None
     captured = None if ambient is None else frozenset(ambient)
     has_spec, has_file = options.get("spec") is not None, options.get("file") is not None
     if has_spec == has_file:
@@ -161,7 +182,7 @@ async def prepare_workflow(arguments: Mapping[str, Any], ports: WorkflowToolPort
             if any(not isinstance(name, str) or not name for name in allowed):
                 raise TypeError("allowed_tools_factory returned invalid tool names")
             captured = allowed if captured is None else captured & allowed
-    return PreparedWorkflow(spec, captured)
+    return PreparedWorkflow(spec, captured, note=note)
 
 
 async def _observe(callback, ports, *args):
@@ -194,7 +215,7 @@ async def submit_workflow(arguments: Mapping[str, Any], ports: WorkflowToolPorts
         raise WorkflowToolInputError("nested_workflow_forbidden")
     if any(key in options for key in ("wait", "sync")) or ("detached" in options and options["detached"] is not True):
         raise WorkflowToolInputError("workflow_async_only")
-    prepared = await prepare_workflow(options, ports)
+    prepared = await prepare_workflow(options, ports, enforce_note=ports.require_note)
     warning = await _observe(ports.on_compiled, ports, copy.deepcopy(prepared.spec.to_dict()))
     from power_loop.agent.runtime_types import RequestOptions, TargetRef, plain
     from power_loop.runtime.child_tasks import tool_actor
@@ -212,6 +233,7 @@ async def submit_workflow(arguments: Mapping[str, Any], ports: WorkflowToolPorts
         actor=actor,
         descriptor=loop._runtime_worker_context.descriptor,
         options=RequestOptions(tools=sorted(prepared.allowed_tools) if prepared.allowed_tools is not None else None),
+        note=prepared.note,
     )
     receipt = {
         "version": 1,
@@ -223,6 +245,8 @@ async def submit_workflow(arguments: Mapping[str, Any], ports: WorkflowToolPorts
         "completion_delivery": "owner_inbox",
         "view_warnings": [warning] if warning else [],
     }
+    if prepared.note is not None:
+        receipt["note"] = prepared.note
 
     accepted = WorkflowAdmission(
         WorkflowSpec.from_json(copy.deepcopy(prepared.spec.to_dict())), handle, copy.deepcopy(receipt)
@@ -243,6 +267,7 @@ def workflow_tool_definition(*, allow_inline_spec=True, description_suffix=""):
         "node": {"type": "string"},
         "node_session_id": {"type": "string"},
         "message": {"type": "string"},
+        "note": {"type": "string", "description": "Concise memo summarizing the workflow run or node send (retained after context projection)."},
         "urgent": {"type": "boolean"},
         "reason": {"type": "string"},
         "limit": {"type": "integer", "minimum": 1, "maximum": 100},
@@ -476,7 +501,8 @@ async def run_workflow_tool(arguments=None, *, ports=None, **kwargs):
         if action == "validate":
             from .tool import _spec_summary
 
-            prepared = await prepare_workflow(options, ports)
+            validate_ports = replace(ports, require_note=False) if ports.require_note else ports
+            prepared = await prepare_workflow(options, validate_ports, enforce_note=False)
             return _dump({"status": "valid", "summary": _spec_summary(prepared.spec)})
         if action == "list" or action == "status" and not options.get("run_id"):
             run_ids = await journal.list_run_ids(loop.store, sid)
@@ -516,6 +542,12 @@ async def run_workflow_tool(arguments=None, *, ports=None, **kwargs):
                         raise WorkflowToolInputError("workflow_node_required")
                     if not isinstance(options.get("message"), str):
                         raise WorkflowToolInputError("workflow_message_required")
+                    raw_note = options.get("note")
+                    if raw_note is not None and not isinstance(raw_note, str):
+                        raise WorkflowToolInputError("workflow_note_must_be_string")
+                    send_note = raw_note.strip() if isinstance(raw_note, str) and raw_note.strip() else None
+                    if ports.require_note and send_note is None:
+                        raise WorkflowToolInputError("workflow_note_required")
                     _binding, trusted = await tool_actor(loop)
                     message_id = "inp_" + sha256_canonical([
                         "workflow_node_send", trusted.call_ref.to_dict(), trusted.tool_call_id,
@@ -524,6 +556,8 @@ async def run_workflow_tool(arguments=None, *, ports=None, **kwargs):
                         selected, options["message"], message_id=message_id, actor=trusted,
                         priority="urgent" if options.get("urgent") is True else "normal",
                     ))
+                    if send_note is not None and isinstance(value, dict):
+                        value["note"] = send_note
         return _dump(value)
     except (WorkflowToolInputError, WorkflowSpecError, RuntimeRequestError) as exc:
         return _dump({"error": {"code": getattr(exc, "code", str(exc))}})

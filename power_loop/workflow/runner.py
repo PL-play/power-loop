@@ -61,7 +61,18 @@ def _normalize_node_status(raw: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
-async def submit(client, target, spec, *, message_id, actor, descriptor=None, options=None, parent=None):
+async def submit(
+    client,
+    target,
+    spec,
+    *,
+    message_id,
+    actor,
+    descriptor=None,
+    options=None,
+    parent=None,
+    note: str | None = None,
+):
     """Create only the independent driver and its frozen start input."""
     del parent
     client._require_open()
@@ -95,16 +106,20 @@ async def submit(client, target, spec, *, message_id, actor, descriptor=None, op
                 key: value for key, value in descriptor.config["workflow"].get("options", {}).items()
                 if key in RequestOptions.__dataclass_fields__
             })
+    wf_entry: dict[str, Any] = {
+        "spec": spec.to_dict(),
+        "allowed_tools": plain(options.tools),
+        "options": plain(options),
+    }
+    clean_note = note.strip() if isinstance(note, str) and note.strip() else None
+    if clean_note is not None:
+        wf_entry["note"] = clean_note
     descriptor = replace(
         descriptor,
         kind="workflow_driver",
         config={
             **plain(descriptor.config),
-            "workflow": {
-                "spec": spec.to_dict(),
-                "allowed_tools": plain(options.tools),
-                "options": plain(options),
-            },
+            "workflow": wf_entry,
         },
     )
     started_at_ms = now_ms()
@@ -125,6 +140,8 @@ async def submit(client, target, spec, *, message_id, actor, descriptor=None, op
         "continuation": {},
         "execution_revision": 0,
     }
+    if clean_note is not None:
+        saved["note"] = clean_note
     await port.create_workflow_session(
         descriptor,
         parent=target,
@@ -1239,6 +1256,8 @@ async def _complete_driver(
         eff_status = info["effective_status"]
         eff_cby = info["effective_cancel_by"] if eff_status == "cancelled" else None
         agg_final = dict(aggregate)
+        if saved.get("note") and not agg_final.get("note"):
+            agg_final["note"] = saved["note"]
         if eff_status == "cancelled":
             agg_final["status"] = "cancelled"
             agg_final["cancel_by"] = eff_cby

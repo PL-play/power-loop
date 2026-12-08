@@ -77,6 +77,12 @@ class AgentSpec:
     output_schema: dict[str, Any] | None = None
     lifecycle: str = SubagentLifecycle.EPHEMERAL.value
     metadata: dict[str, Any] = field(default_factory=dict)
+    # True = host-authorized independent tool set (may include tools not granted to parent).
+    independent_tools: bool = False
+    # Optional independent skill names for this child (None = inherit parent's skills).
+    skills: list[str] | None = None
+    # Optional concise memo explaining the delegated work (preserved in receipts/projection).
+    note: str | None = None
 
     # ── validation ────────────────────────────────────────────────────────
 
@@ -100,6 +106,13 @@ class AgentSpec:
             self.output_schema.get("strict", True), bool
         ):
             raise AgentSpecError("AgentSpec.output_schema.strict must be a boolean")
+        if not isinstance(self.independent_tools, bool):
+            raise AgentSpecError("AgentSpec.independent_tools must be a boolean")
+        if self.skills is not None:
+            if not isinstance(self.skills, list) or not all(isinstance(x, str) for x in self.skills):
+                raise AgentSpecError("AgentSpec.skills must be a list[str] or None")
+        if self.note is not None and not isinstance(self.note, str):
+            raise AgentSpecError("AgentSpec.note must be a string or None")
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> AgentSpec:

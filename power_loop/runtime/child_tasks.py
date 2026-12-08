@@ -61,10 +61,13 @@ async def create(loop, spec, task, *, on_created=None):
     effective = get_effective_tools()
     allowed = [name for name in names if effective is None or name in effective]
     if spec.tools is not None:
-        missing = set(spec.tools) - set(allowed)
-        if missing:
-            raise RuntimeRequestError("forbidden", "child tools exceed the current tool grant")
-        allowed = list(spec.tools)
+        if spec.independent_tools:
+            allowed = list(spec.tools)
+        else:
+            missing = set(spec.tools) - set(allowed)
+            if missing:
+                raise RuntimeRequestError("forbidden", "child tools exceed the current tool grant")
+            allowed = list(spec.tools)
     allowed = role_tools(allowed, "subagent", registry=loop.tool_registry)
     config = _child_config(spec, loop)
     options = RequestOptions(tools=allowed, **{name: getattr(config, name) for name in (
@@ -90,7 +93,7 @@ async def create(loop, spec, task, *, on_created=None):
     await loop._runtime_worker.runtime.client._notify(
         target, start.message_id, start, ["work", "activation"]
     )
-    return {
+    receipt_out = {
         "target_ref": plain(target),
         "input_ref": plain(start),
         "session_id": target.session_id,
@@ -99,9 +102,12 @@ async def create(loop, spec, task, *, on_created=None):
         "newly_accepted": receipt.newly_accepted,
         "mode": "create",
     }
+    if spec.note and spec.note.strip():
+        receipt_out["note"] = spec.note.strip()
+    return receipt_out
 
 
-async def send_input(loop, sid, message, *, urgent=False):
+async def send_input(loop, sid, message, *, urgent=False, note: str | None = None):
     from .execution_roles import require_orchestration
 
     await require_orchestration(loop, "subagent")
@@ -119,10 +125,13 @@ async def send_input(loop, sid, message, *, urgent=False):
     message_id = "inp_" + sha256_canonical([
         "child_send", actor.session_id, plain(actor.call_ref), actor.tool_call_id,
     ])[:56]
-    return plain(await loop._runtime_worker.runtime.client.send(
+    out = plain(await loop._runtime_worker.runtime.client.send(
         target,
         message,
         message_id=message_id,
         actor=actor,
         priority="urgent" if urgent else "normal",
     ))
+    if isinstance(note, str) and note.strip() and isinstance(out, dict):
+        out["note"] = note.strip()
+    return out

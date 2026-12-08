@@ -71,6 +71,13 @@ SPAWN_AGENT_DEFINITION = ToolDefinition(pricing=Free("composite"),
                     "结果会被解析后返回"
                 ),
             },
+            "note": {
+                "type": "string",
+                "description": (
+                    "Concise memo describing the delegated task or follow-up (retained in receipts "
+                    "and projected history after context distillation)."
+                ),
+            },
         },
         "required": [],
     },
@@ -89,13 +96,19 @@ _DEFAULT_SUB_SYSTEM_PROMPT = (
 )
 
 
-async def _handle_spawn_agent(**kwargs: Any) -> str:
+async def _handle_spawn_agent(*, _require_note: bool = False, **kwargs: Any) -> str:
     loop = get_current_loop()
     if loop is None:
         return (
             "Error: spawn_agent must be invoked from inside an active "
             "StatefulAgentLoop run."
         )
+    raw_note = kwargs.get("note")
+    if raw_note is not None and not isinstance(raw_note, str):
+        return "Error: 'note' must be a non-empty string."
+    note = raw_note.strip() if isinstance(raw_note, str) else ""
+    if _require_note and not note:
+        return "Error: spawn_agent requires a non-empty 'note' (concise memo retained after context projection)."
     action = kwargs.get("action", "create")
     if action == "send":
         from power_loop.runtime.child_tasks import send_input
@@ -103,10 +116,12 @@ async def _handle_spawn_agent(**kwargs: Any) -> str:
         if not sid or not isinstance(message, str) or not message.strip():
             return "Error: send requires sub_session and message."
         if any(k in kwargs for k in ("task", "name", "system_prompt", "tools", "max_rounds", "output_schema")):
-            return "Error: send retains the original contract; provide only sub_session, message and urgent."
+            return "Error: send retains the original contract; provide only sub_session, message, urgent and note."
         try:
-            return json.dumps(await send_input(loop, sid, message, urgent=kwargs.get("urgent") is True),
-                              ensure_ascii=False)
+            return json.dumps(
+                await send_input(loop, sid, message, urgent=kwargs.get("urgent") is True, note=note or None),
+                ensure_ascii=False,
+            )
         except ValueError as exc:
             return "Error: " + str(exc)
     if action != "create":
@@ -133,6 +148,7 @@ async def _handle_spawn_agent(**kwargs: Any) -> str:
             max_rounds=int(kwargs.get("max_rounds") or DEFAULT_MAX_ROUNDS),
             output_schema=output_schema,
             lifecycle="linked",
+            note=note or None,
         )
     except AgentSpecError as exc:
         return f"Error: spawn_agent 参数有误，子 agent 没有启动：{exc}"
@@ -147,7 +163,7 @@ async def _handle_spawn_agent(**kwargs: Any) -> str:
 # ── registration helpers ──────────────────────────────────────────────────
 
 
-def register_spawn_agent(registry, *, overwrite: bool = False) -> None:
+def register_spawn_agent(registry, *, overwrite: bool = False, require_note: bool = False) -> None:
     """Register the spawn_agent tool on ``registry``.
 
     Usage::
@@ -156,11 +172,25 @@ def register_spawn_agent(registry, *, overwrite: bool = False) -> None:
         registry = create_default_tool_registry(workspace_dir="/path/to/project")
         register_spawn_agent(registry)
     """
+    from dataclasses import replace
+
     from power_loop.runtime.delegation import result_view
     from power_loop.runtime.tool_contracts import FunctionRuntimeTool, ToolDispatchPolicy, ToolRuntimeContract
 
-    registry.register(SPAWN_AGENT_DEFINITION, FunctionRuntimeTool(
-        _handle_spawn_agent, ToolRuntimeContract("sdk.subagent", background_allowed=False, allowed_roles=("main",)),
+    definition = SPAWN_AGENT_DEFINITION
+    handler = _handle_spawn_agent
+    if require_note:
+        schema = dict(definition.input_schema)
+        schema["required"] = ["note"]
+        definition = replace(definition, input_schema=schema, required_params=("note",))
+
+        async def _handler_with_note(**kwargs: Any) -> str:
+            return await _handle_spawn_agent(_require_note=True, **kwargs)
+
+        handler = _handler_with_note
+
+    registry.register(definition, FunctionRuntimeTool(
+        handler, ToolRuntimeContract("sdk.subagent", background_allowed=False, allowed_roles=("main",)),
         policy=lambda arguments: ToolDispatchPolicy(native_admitted=True), formatter=result_view,
     ), overwrite=overwrite)
 

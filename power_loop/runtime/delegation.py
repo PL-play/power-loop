@@ -148,7 +148,10 @@ async def run_inline(spec, task, *, parent_loop):
     if getattr(parent_loop, "_host_command", None) is not None:
         from .host_commands import consume_result
         await consume_result(parent_loop)
-    return {**plain(result), "session_id": sub_sid, "run_id": receipt["run_id"]}
+    out = {**plain(result), "session_id": sub_sid, "run_id": receipt["run_id"]}
+    if spec.note and spec.note.strip():
+        out["note"] = spec.note.strip()
+    return out
 
 
 def result_view(text: str, cap: int = 600) -> str | None:
