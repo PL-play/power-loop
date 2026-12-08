@@ -133,7 +133,7 @@ async def prepare_workflow(
     if raw_note is not None and not isinstance(raw_note, str):
         raise WorkflowToolInputError("workflow_note_must_be_string")
     note = raw_note.strip() if isinstance(raw_note, str) and raw_note.strip() else None
-    if (enforce_note or ports.require_note) and note is None:
+    if enforce_note and note is None:
         raise WorkflowToolInputError("workflow_note_required")
     # Capture before a host loader can await; when inherit_parent_tools=True (lazy default),
     # never let a host whitelist accidentally widen the actual calling send's effective tools.

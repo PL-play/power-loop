@@ -85,11 +85,19 @@ async def test_prepare_workflow_independent_tools_and_note() -> None:
         assert indep.allowed_tools == frozenset({"app", "edit_file", "read_file"})
         assert indep.note == "构建后端模块与单测"
 
-        # Missing note raises when require_note=True.
+        # validate path (enforce_note=False) waives note even when require_note=True.
+        validated = await prepare_workflow(
+            {"spec": spec},
+            WorkflowToolPorts(inherit_parent_tools=False, require_note=True),
+        )
+        assert validated.note is None
+
+        # create path (enforce_note=True) rejects missing note.
         with pytest.raises(WorkflowToolInputError, match="workflow_note_required"):
             await prepare_workflow(
                 {"spec": spec},
                 WorkflowToolPorts(inherit_parent_tools=False, require_note=True),
+                enforce_note=True,
             )
     finally:
         reset_effective_tools(tok)
