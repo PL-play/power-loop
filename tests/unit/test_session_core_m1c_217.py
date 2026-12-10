@@ -2750,15 +2750,17 @@ async def test_m1c_r3_single_level_delegation_blocks_subagent_and_workflow_leaf(
     register_spawn_agent(reg)
     register_workflow_tools(reg)
 
-    # 1) Tool exposure contracts: ONLY "main" sees spawn_agent and create_workflow!
+    # 1) Tool exposure contracts: ONLY "main" sees spawn_agent; "main" and "subagent" see create_workflow; "workflow_node" sees neither!
     assert resolve(reg.get("spawn_agent")).runtime_contract.allowed_roles == ("main",)
-    assert resolve(reg.get("create_workflow")).runtime_contract.allowed_roles == ("main",)
+    assert resolve(reg.get("create_workflow")).runtime_contract.allowed_roles == ("main", "subagent")
     assert "spawn_agent" in role_tools(reg.names(), "main", registry=reg)
     assert "create_workflow" in role_tools(reg.names(), "main", registry=reg)
-    for restricted_role in ("subagent", "workflow_node"):
-        exposed = role_tools(reg.names(), restricted_role, registry=reg)
-        assert "spawn_agent" not in exposed, (restricted_role, exposed)
-        assert "create_workflow" not in exposed, (restricted_role, exposed)
+    sub_exposed = role_tools(reg.names(), "subagent", registry=reg)
+    assert "spawn_agent" not in sub_exposed
+    assert "create_workflow" in sub_exposed
+    leaf_exposed = role_tools(reg.names(), "workflow_node", registry=reg)
+    assert "spawn_agent" not in leaf_exposed
+    assert "create_workflow" not in leaf_exposed
 
     # 2) Real Worker verification: main spawns subagent (allowed), Driver creates workflow leaf (allowed),
     #    both subagent and workflow leaf attempt spawn_agent + create_workflow (both rejected, 0 children created!)
@@ -2801,8 +2803,10 @@ async def test_m1c_r3_single_level_delegation_blocks_subagent_and_workflow_leaf(
                             "function": {
                                 "name": "create_workflow",
                                 "arguments": json.dumps({
-                                    "name": "nested_wf",
-                                    "root": {"type": "agent", "id": "a", "spec": {"name": "a", "system_prompt": "hi"}},
+                                    "spec": {
+                                        "name": "nested_wf",
+                                        "root": {"type": "agent", "id": "a", "spec": {"name": "a", "system_prompt": "hi"}},
+                                    },
                                 }),
                             },
                         },
@@ -2860,15 +2864,17 @@ async def test_m1c_r3_single_level_delegation_blocks_subagent_and_workflow_leaf(
         )
         assert sub_res.status == "completed"
         assert "spawn_agent" not in seen_tools_by_sid[sub_sid]
-        assert "create_workflow" not in seen_tools_by_sid[sub_sid]
+        assert "create_workflow" in seen_tools_by_sid[sub_sid]
         assert runtime_checks[sub_sid]["subagent"] == "execution_role_forbids_subagent"
-        assert runtime_checks[sub_sid]["workflow"] == "execution_role_forbids_workflow"
+        assert runtime_checks[sub_sid]["workflow"] == "allowed"
         assert "execution_role_forbids_subagent" in runtime_checks[sub_sid]["direct_spawn_handler"]
-        # Subagent MUST NOT have created any children!
+        # Subagent is permitted to create a workflow_driver child (depth=2), never an agent subagent child!
         sub_children = await store._db.fetchall(
-            f"SELECT session_id FROM {store.t.sessions} WHERE parent_session_id=?", (sub_sid,),
+            f"SELECT session_id,session_kind,depth FROM {store.t.sessions} WHERE parent_session_id=?", (sub_sid,),
         )
-        assert sub_children == []
+        assert len(sub_children) == 1
+        assert sub_children[0]["session_kind"] == "workflow_driver"
+        assert int(sub_children[0]["depth"]) == 2
 
         # Driver creates a workflow_node leaf (depth=2) -> ALLOWED; leaf trying spawn_agent/workflow -> BLOCKED!
         drv_desc = replace(DESCRIPTOR, kind="workflow_driver")
@@ -2902,9 +2908,9 @@ async def test_m1c_r3_single_level_delegation_blocks_subagent_and_workflow_leaf(
         assert runtime_checks["r3-perm-leaf"]["subagent"] == "execution_role_forbids_subagent"
         assert runtime_checks["r3-perm-leaf"]["workflow"] == "execution_role_forbids_workflow"
         assert "execution_role_forbids_subagent" in runtime_checks["r3-perm-leaf"]["direct_spawn_handler"]
-        # Workflow leaf MUST NOT have created any depth=3 child session!
+        # Workflow leaf MUST NOT have created any child session!
         leaf_children = await store._db.fetchall(
-            f"SELECT session_id FROM {store.t.sessions} WHERE parent_session_id=? OR depth>=3",
+            f"SELECT session_id FROM {store.t.sessions} WHERE parent_session_id=?",
             ("r3-perm-leaf",),
         )
         assert leaf_children == []
@@ -3146,30 +3152,46 @@ async def test_m1c_r4_public_runtime_client_workflow_blocks_subagent_and_leaf(re
         assert cm_leaf.queued_targets == (TargetRef(store.store_id, "r4-wf-leaf"),)
         leaf = cm_leaf.queued_targets[0]
 
+        # Positive 2: Subagent calling public RuntimeClient.workflow -> ALLOWED (creates depth=2 Driver)!
+        sub_actor = TrustedActor(ACTOR.tenant_id, ACTOR.principal_id, sub.session_id)
+        sub_wf_handle = await client.workflow(sub, wf_spec, message_id="wf-sub-allowed", actor=sub_actor)
+        sub_drv_row = await store._db.fetchone(
+            f"SELECT parent_session_id,session_kind,depth FROM {store.t.sessions} WHERE session_id=?",
+            (sub_wf_handle.target.session_id,),
+        )
+        assert sub_drv_row is not None
+        assert sub_drv_row["parent_session_id"] == sub.session_id
+        assert sub_drv_row["session_kind"] == "workflow_driver"
+        assert int(sub_drv_row["depth"]) == 2
+
         before_sessions = await store._db.fetchall(f"SELECT session_id FROM {store.t.sessions}")
         before_queue = await store._db.fetchall(f"SELECT session_id,item_id FROM {store.t.follow_up_queue}")
 
-        # Negative 1: Ordinary subagent calling public RuntimeClient.workflow -> REJECTED!
-        sub_actor = TrustedActor(ACTOR.tenant_id, ACTOR.principal_id, sub.session_id)
-        with pytest.raises(RuntimeRequestError) as sub_exc:
-            await client.workflow(sub, wf_spec, message_id="wf-sub-illegal", actor=sub_actor)
-        assert sub_exc.value.code == "forbidden"
-        assert "execution_role_forbids_workflow" in str(sub_exc.value)
-
-        # Negative 2: Legitimate workflow leaf calling public RuntimeClient.workflow -> REJECTED!
+        # Negative 1: Legitimate workflow leaf calling public RuntimeClient.workflow -> REJECTED!
         leaf_actor = TrustedActor(ACTOR.tenant_id, ACTOR.principal_id, leaf.session_id)
         with pytest.raises(RuntimeRequestError) as leaf_exc:
             await client.workflow(leaf, wf_spec, message_id="wf-leaf-illegal", actor=leaf_actor)
         assert leaf_exc.value.code == "forbidden"
         assert "execution_role_forbids_workflow" in str(leaf_exc.value)
 
-        # Verify 0 new Driver sessions (depth=3 == 0) and 0 new start inputs were created!
+        # Negative 2: Background session calling public RuntimeClient.workflow -> REJECTED!
+        bg_desc = replace(DESCRIPTOR, kind="background")
+        bg = await client.create_session(
+            bg_desc, actor=ACTOR, parent=main, options={"session_id": "r4-wf-bg"},
+        )
+        before_sessions = await store._db.fetchall(f"SELECT session_id FROM {store.t.sessions}")
+        before_queue = await store._db.fetchall(f"SELECT session_id,item_id FROM {store.t.follow_up_queue}")
+        bg_actor = TrustedActor(ACTOR.tenant_id, ACTOR.principal_id, bg.session_id)
+        with pytest.raises(RuntimeRequestError) as bg_exc:
+            await client.workflow(bg, wf_spec, message_id="wf-bg-illegal", actor=bg_actor)
+        assert bg_exc.value.code == "forbidden"
+        assert "execution_role_forbids_workflow" in str(bg_exc.value)
+
+        # Verify 0 illegal Driver sessions or start inputs were created by leaf or background!
         after_sessions = await store._db.fetchall(f"SELECT session_id FROM {store.t.sessions}")
         after_queue = await store._db.fetchall(f"SELECT session_id,item_id FROM {store.t.follow_up_queue}")
         assert len(after_sessions) == len(before_sessions)
         assert len(after_queue) == len(before_queue)
-        deep = await store._db.fetchall(f"SELECT session_id FROM {store.t.sessions} WHERE depth>=3")
-        assert deep == []
     finally:
         await client.aclose()
         await transport.aclose()
@@ -3188,9 +3210,9 @@ async def test_m1c_r4_main_spawn_agent_send_input_zero_role_query(registry_store
     send_input_slices: list[list[dict[str, Any]]] = []
     orig_send_input = child_tasks.send_input
 
-    async def metered_send_input(loop, sid, message, *, urgent=False):
+    async def metered_send_input(loop, sid, message, *, urgent=False, **kwargs):
         start_idx = len(profiled.records)
-        res = await orig_send_input(loop, sid, message, urgent=urgent)
+        res = await orig_send_input(loop, sid, message, urgent=urgent, **kwargs)
         send_input_slices.append(list(profiled.records[start_idx:]))
         return res
 

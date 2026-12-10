@@ -51,7 +51,7 @@ from power_loop.runtime.store.types import (
 )
 
 DEFAULT_TABLE_PREFIX = "pl_"
-DEFAULT_MAX_SPAWN_DEPTH = 3
+DEFAULT_MAX_SPAWN_DEPTH = 5
 
 
 @dataclass(frozen=True)

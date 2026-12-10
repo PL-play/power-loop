@@ -703,7 +703,7 @@ def workflow_runtime_tool(handler, *, key="sdk.workflow"):
 
     return FunctionRuntimeTool(
         handler,
-        ToolRuntimeContract(key, background_allowed=False, allowed_roles=("main",)),
+        ToolRuntimeContract(key, background_allowed=False, allowed_roles=("main", "subagent")),
         policy=lambda arguments: ToolDispatchPolicy(
             native_admitted=arguments.get("action", "help") in _ACTIONS,
             control_only=(

@@ -828,10 +828,10 @@ class RuntimeInputStore:
                             raise RuntimeRequestError("cancelled", parent_row["cancel_reason"] or "parent_cancelled")
                         if parent_cancel_seq is not None and int(parent_row["cancel_seq"]) > int(parent_cancel_seq):
                             raise RuntimeRequestError("cancelled", "parent_cancelled")
-                        if any(sp.descriptor.kind == "workflow_driver" for sp in remaining) and (
-                            parent_row["parent_session_id"] is not None or parent_row["session_kind"] != "agent"
-                        ):
-                            raise RuntimeRequestError("forbidden", "execution_role_forbids_workflow")
+                        if any(sp.descriptor.kind == "workflow_driver" for sp in remaining):
+                            if not self._can_launch_workflow_driver(parent_row):
+                                raise RuntimeRequestError("forbidden", "execution_role_forbids_workflow")
+                            await self._mark_parent_has_child_workflow_tx(tx, parent_row)
 
                         database_now = int(parent_row["_db_now"])
                         root_id = str(parent_row["root_session_id"])
@@ -1032,6 +1032,56 @@ class RuntimeInputStore:
                 remaining = missing
         return CreateManyResult(preclaimed=(), queued_targets=(), already_created=True)
 
+    @staticmethod
+    def _can_launch_workflow_driver(session_row) -> bool:
+        """Allow main and subagent roles to launch workflows; forbid workflow_node, workflow_driver, and background."""
+        if session_row["session_kind"] != "agent":
+            return False
+        if session_row["parent_session_id"] is None:
+            return True
+        raw_desc = (
+            session_row.get("descriptor_json")
+            if hasattr(session_row, "get")
+            else session_row["descriptor_json"]
+        )
+        if not raw_desc:
+            return True
+        cfg = json.loads(raw_desc).get("config") or {}
+        return "workflow_node" not in cfg
+
+    async def _mark_parent_has_child_workflow_tx(self, tx, parent_row) -> None:
+        """Tag a subagent's session-level result_route_json once when it creates a child workflow_driver,
+        so normal non-workflow subagents execute 0 extra SQL in _final_tx."""
+        if parent_row["parent_session_id"] is None or not parent_row["result_route_json"]:
+            return
+        p_route = json.loads(parent_row["result_route_json"])
+        if isinstance(p_route, dict) and not p_route.get("has_child_workflow"):
+            p_route["has_child_workflow"] = True
+            await tx.execute(
+                f"UPDATE {self.s} SET result_route_json=? WHERE session_id=?",
+                (canonical(p_route), parent_row["session_id"]),
+            )
+
+    async def _has_unfinished_child_workflow_tx(self, tx, sid: str, *, has_pending: bool) -> bool:
+        """Return True when a subagent still has a running/queued child workflow_driver or an unconsumed workflow_result."""
+        active_wf = await tx.fetchone(
+            f"SELECT 1 AS present FROM {self.s} "
+            "WHERE parent_session_id=? AND session_kind='workflow_driver' "
+            "AND lifecycle='open' AND execution_state IN ('queued','running') LIMIT 1",
+            (sid,),
+        )
+        if active_wf is not None:
+            return True
+        if has_pending:
+            pending_wf_res = await tx.fetchone(
+                f"SELECT 1 AS present FROM {self.q} "
+                "WHERE session_id=? AND status='pending' AND kind='workflow_result' LIMIT 1",
+                (sid,),
+            )
+            if pending_wf_res is not None:
+                return True
+        return False
+
     async def create_workflow_session(
         self, descriptor: RuntimeDescriptor, *, parent: TargetRef, actor,
         target: TargetRef, start: InputRef, body, result_kind: str,
@@ -1068,14 +1118,12 @@ class RuntimeInputStore:
                         existing_id=(target.session_id if existing is not None else None),
                     )
                     is_driver_launch = descriptor.kind == "workflow_driver" or result_kind == "workflow_result"
-                    is_main_agent = (
-                        parent_session["parent_session_id"] is None
-                        and parent_session["session_kind"] == "agent"
-                    )
+                    can_launch_driver = self._can_launch_workflow_driver(parent_session)
                     if is_driver_launch:
-                        if not is_main_agent:
+                        if not can_launch_driver:
                             raise RuntimeRequestError("forbidden", "execution_role_forbids_workflow")
-                    elif parent_session["session_kind"] != "workflow_driver" and not is_main_agent:
+                        await self._mark_parent_has_child_workflow_tx(tx, parent_session)
+                    elif parent_session["session_kind"] != "workflow_driver" and not can_launch_driver:
                         raise RuntimeRequestError("forbidden", "execution_role_forbids_workflow")
                     if existing is None:
                         if attempt:
@@ -3455,6 +3503,34 @@ class RuntimeInputStore:
                         if batch.start_input_message_id else deliver_source_ref
                     )
 
+        awaiting_child_workflow = False
+        deferred_waiting_ids: list[str] = []
+        if (
+            deliver_parent_sid is not None
+            and deliver_res_kind == "agent_result"
+            and not is_driver
+            and not closed_raced
+            and bool(route and route.get("has_child_workflow"))
+        ):
+            if (
+                effective_status == "completed"
+                and not cancel_raced
+                and await self._has_unfinished_child_workflow_tx(tx, sid, has_pending=has_pending)
+            ):
+                awaiting_child_workflow = True
+                deliver_parent_sid = None
+                deliver_res_kind = None
+            elif int(batch.send_index) > 1:
+                wrows = await tx.fetchall(
+                    f"SELECT item_id FROM {self.q} "
+                    "WHERE session_id=? AND status='waiting_continuation' "
+                    "AND terminal_status IS NULL ORDER BY id ASC",
+                    (sid,),
+                )
+                if wrows:
+                    deferred_waiting_ids = [str(r["item_id"]) for r in wrows]
+                    deliver_source_ref = InputRef(batch.target.store_id, sid, deferred_waiting_ids[-1])
+
         if deliver_parent_sid is not None and deliver_res_kind is not None:
             child_wake = 0 if (effective_cancel_by == "subtree" or subtree_raced) else 1
             route_final_text = final_text
@@ -3612,9 +3688,25 @@ class RuntimeInputStore:
             and not is_driver
             and (delivery_error is not None or len(consumed_refs) > 1)
         )
+        if awaiting_child_workflow and consumed_refs:
+            c_ids_wait = [ref.message_id for ref in consumed_refs]
+            c_ph_wait = ",".join("?" for _ in c_ids_wait)
+            await tx.execute(
+                f"UPDATE {self.q} SET status='waiting_continuation' "
+                "WHERE session_id=? AND status='delivered' AND delivered_send_index=? "
+                f"AND kind='user' AND terminal_status IS NULL AND item_id IN ({c_ph_wait})",
+                (sid, batch.send_index, *c_ids_wait),
+            )
+
         target_chain_ids: tuple[str, ...] | None = settle_chain_ids
         if target_chain_ids is None and settle_start_input and batch.start_input_message_id is not None:
             target_chain_ids = (batch.start_input_message_id,)
+        if deferred_waiting_ids:
+            merged_chain = list(target_chain_ids or ())
+            for wid in deferred_waiting_ids:
+                if wid not in merged_chain:
+                    merged_chain.append(wid)
+            target_chain_ids = tuple(merged_chain)
         if target_chain_ids:
             ph = ",".join("?" for _ in target_chain_ids)
             await tx.execute(
@@ -5720,6 +5812,64 @@ class RuntimeInputStore:
                         "AND status='waiting_continuation' AND terminal_status IS NULL",
                         (cancel_by, res_json_void, reason, delivery_error, sid, *ancestors_to_close),
                     )
+
+        if waiting_by_item and state["session_kind"] == "agent":
+            rem_waiting = [
+                (wid, wrow)
+                for wid, wrow in list(waiting_by_item.items())
+                if wrow["terminal_status"] is None
+            ]
+            if rem_waiting:
+                last_wid, last_wrow = rem_waiting[-1]
+                w_delivery_error = None
+                if route is not None:
+                    w_si = (
+                        int(last_wrow["delivered_send_index"])
+                        if last_wrow["delivered_send_index"] is not None
+                        else (int(state["send_index"]) or None)
+                    )
+                    w_ref = InputRef(self.store.store_id, sid, last_wid)
+                    cancelled_res = Result(
+                        w_ref, target, "cancelled", w_si, None,
+                        error=reason, error_code="cancelled", cancel_by=cancel_by,
+                    )
+                    parent_ref, w_delivery_error = await self._river_deliver_tx(
+                        tx,
+                        child_target=target,
+                        child_tenant_id=state["tenant_id"],
+                        child_principal_id=state["principal_id"],
+                        parent_session_id=route["target"]["session_id"],
+                        start_ref=InputRef(**route["input_ref"]),
+                        result=cancelled_res,
+                        result_kind=route["result_kind"],
+                        child_wake=child_wake,
+                        activations=activations,
+                        _driver_events_out=_driver_events_out,
+                    )
+                    if w_delivery_error is None and cascaded_delivered is not None:
+                        cascaded_delivered.setdefault(parent_ref.session_id, set()).add(parent_ref.message_id)
+                    elif w_delivery_error is not None and undeliverables is not None:
+                        undeliverables.append((
+                            target,
+                            route["target"]["session_id"],
+                            replace(cancelled_res, result_delivery_error=w_delivery_error),
+                            route["result_kind"],
+                            w_delivery_error,
+                        ))
+                rem_ids = [wid for wid, _ in rem_waiting]
+                affected_w = await tx.execute(
+                    f"UPDATE {self.q} SET status='delivered',terminal_status='cancelled',cancel_by=?,"
+                    "result_send_index=delivered_send_index,error_code='cancelled',error_detail=?,"
+                    f"result_delivery_error=?,completed_at={now_sql} WHERE session_id=? "
+                    f"AND item_id IN ({','.join('?' for _ in rem_ids)}) "
+                    "AND status='waiting_continuation' AND terminal_status IS NULL",
+                    (cancel_by, reason, w_delivery_error, sid, *rem_ids),
+                )
+                changed += affected_w
+                if affected_w:
+                    for wid in rem_ids:
+                        waiting_by_item.pop(wid, None)
+                        completed_refs.append(InputRef(self.store.store_id, sid, wid))
 
         # Handle queued pre-staged child (send_index=0 and ready_item_json IS NOT NULL)
         is_prestaged = int(state["send_index"]) == 0 and bool(state["ready_item_json"])

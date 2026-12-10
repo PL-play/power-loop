@@ -41,7 +41,7 @@ async def session_role(store, sid: str) -> str:
 
 
 async def require_orchestration(loop, capability: str, *, sid: str | None = None) -> None:
-    allowed_roles = {"workflow": ("main",), "subagent": ("main",)}
+    allowed_roles = {"workflow": ("main", "subagent"), "subagent": ("main",)}
     if capability not in allowed_roles:
         raise ValueError("unknown_orchestration_capability")
     if not finite_delegation(loop):
@@ -55,10 +55,21 @@ async def require_orchestration(loop, capability: str, *, sid: str | None = None
         and getattr(ctx, "session_id", None) == sid
         and getattr(ctx, "descriptor", None) is not None
     ):
-        role = role_from_facts(ctx.parent_session_id, ctx.descriptor.kind, ctx.descriptor.config)
+        kind = ctx.descriptor.kind
+        role = role_from_facts(ctx.parent_session_id, kind, ctx.descriptor.config)
     else:
-        role = await session_role(await loop._ensure_store(), sid)
-    if role not in allowed_roles[capability]:
+        store = await loop._ensure_store()
+        row = await store._db.fetchone(
+            f"SELECT parent_session_id,session_kind,descriptor_json FROM {store.t.sessions} "
+            "WHERE session_id=?", (sid,),
+        )
+        if row is None:
+            raise ValueError("execution_role_unavailable")
+        import json
+        kind = row["session_kind"]
+        config = json.loads(row["descriptor_json"]).get("config") or {}
+        role = role_from_facts(row["parent_session_id"], kind, config)
+    if role not in allowed_roles[capability] or (capability == "workflow" and kind != "agent"):
         raise ValueError("execution_role_forbids_" + capability)
 
 
