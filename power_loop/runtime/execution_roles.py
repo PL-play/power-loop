@@ -152,7 +152,10 @@ def role_tools(
         contract = implementation.runtime_contract
         if role not in contract.allowed_roles:
             continue
-        if contract.key == "sdk.subagent" and eff_depth >= eff_max:
+        if (
+            contract.key == "sdk.subagent"
+            or "subagent_spawn" in contract.capabilities
+        ) and eff_depth >= eff_max:
             continue
         result.append(name)
     return result
