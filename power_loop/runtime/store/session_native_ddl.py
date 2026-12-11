@@ -42,6 +42,9 @@ INDEXES = {
     "idx_runtime_retention": (
         "session_runtime_state", ("updated_at", "session_id", "state_key")
     ),
+    "idx_runtime_state_key": (
+        "session_runtime_state", ("state_key", "session_id")
+    ),
     "idx_project_coverage": (
         "project_messages",
         ("session_id", "kind", "projector_version", "source_seq_hi",
@@ -52,6 +55,18 @@ INDEXES = {
     ),
     "idx_projection_session_id": ("project_messages", ("session_id", "id")),
 }
+
+
+def index_ddl_statement(
+    name: str, prefix: str, index: str, table: str, columns: tuple[str, ...],
+) -> str:
+    if name == "postgres" and index == "idx_runtime_state_key":
+        col_sql = "state_key text_pattern_ops,session_id"
+    else:
+        col_sql = ",".join(columns)
+    if name == "mysql":
+        return f"CREATE INDEX {prefix}{index} ON {prefix}{table}({col_sql})"
+    return f"CREATE INDEX IF NOT EXISTS {prefix}{index} ON {prefix}{table}({col_sql})"
 
 
 def session_native_ddl(name: str, prefix: str) -> list[str]:
@@ -201,7 +216,7 @@ def session_native_ddl(name: str, prefix: str) -> list[str]:
         f"ON {p}project_messages(session_id,send_index,kind)",
     ])
     statements.extend(
-        f"CREATE INDEX IF NOT EXISTS {p}{index} ON {p}{table}({','.join(columns)})"
+        index_ddl_statement(name, p, index, table, columns)
         for index, (table, columns) in INDEXES.items()
     )
     return statements

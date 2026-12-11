@@ -246,8 +246,8 @@ class AgentLoopConfig:
         return mt
 
     def __post_init__(self) -> None:
-        if self.delegation_policy != "single_level":
-            raise ValueError("delegation_policy must be single_level")
+        if self.delegation_policy not in ("single_level", "bounded_depth"):
+            raise ValueError("delegation_policy must be single_level or bounded_depth")
         self._validate_context_config()
         # record_hook_events is a closed enum; normalize case and reject typos loudly (consistent
         # with the file's loud-config convention) rather than silently capturing nothing.

@@ -243,8 +243,8 @@ class _ExecutionLoop:
         self._owns_store = store is None
         self._store_open_lock = asyncio.Lock()
         self.config = config if config is not None else AgentLoopConfig()
-        if self.config.delegation_policy != "single_level":
-            raise ValueError("session runtime requires single_level delegation")
+        if self.config.delegation_policy not in ("single_level", "bounded_depth"):
+            raise ValueError("session runtime requires single_level or bounded_depth delegation")
         self.tool_registry = tool_registry
         # Own a FRESH AgentHooks when the caller supplies none — NOT the shared
         # module-level DEFAULT_HOOKS singleton — so per-loop built-in hooks (e.g.

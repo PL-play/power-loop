@@ -2750,14 +2750,18 @@ async def test_m1c_r3_single_level_delegation_blocks_subagent_and_workflow_leaf(
     register_spawn_agent(reg)
     register_workflow_tools(reg)
 
-    # 1) Tool exposure contracts: ONLY "main" sees spawn_agent; "main" and "subagent" see create_workflow; "workflow_node" sees neither!
-    assert resolve(reg.get("spawn_agent")).runtime_contract.allowed_roles == ("main",)
+    # 1) Tool exposure contracts: main & subagent have spawn_agent in allowed_roles, gated by
+    #    agent_depth < max_agent_depth (default max_agent_depth=1 hides spawn_agent on L1;
+    #    max_agent_depth=2 exposes it on L1 and hides it on L2); workflow_node sees neither!
+    assert resolve(reg.get("spawn_agent")).runtime_contract.allowed_roles == ("main", "subagent")
     assert resolve(reg.get("create_workflow")).runtime_contract.allowed_roles == ("main", "subagent")
     assert "spawn_agent" in role_tools(reg.names(), "main", registry=reg)
     assert "create_workflow" in role_tools(reg.names(), "main", registry=reg)
     sub_exposed = role_tools(reg.names(), "subagent", registry=reg)
     assert "spawn_agent" not in sub_exposed
     assert "create_workflow" in sub_exposed
+    assert "spawn_agent" in role_tools(reg.names(), "subagent", registry=reg, agent_depth=1, max_agent_depth=2)
+    assert "spawn_agent" not in role_tools(reg.names(), "subagent", registry=reg, agent_depth=2, max_agent_depth=2)
     leaf_exposed = role_tools(reg.names(), "workflow_node", registry=reg)
     assert "spawn_agent" not in leaf_exposed
     assert "create_workflow" not in leaf_exposed

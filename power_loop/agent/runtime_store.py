@@ -5,6 +5,7 @@ import asyncio
 import json
 import secrets
 import time
+from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from typing import Any
 
@@ -61,6 +62,24 @@ _VALID_RESULT_KINDS = frozenset({
     "background_result",
     "managed_effect_result",
 })
+_ROUTE_RUNTIME_FLAGS = frozenset({
+    "has_async_waits",
+    "has_timers",
+    "timer_armed_send_index",
+    "has_child_workflow",
+    "awaiting_reply_send_index",
+    "awaiting_reply_after_seq",
+})
+
+
+def _canonical_base_route(raw_route_json: str | None) -> str | None:
+    if not raw_route_json:
+        return None
+    parsed = json.loads(raw_route_json)
+    if not isinstance(parsed, dict):
+        return raw_route_json
+    stripped = {k: v for k, v in parsed.items() if k not in _ROUTE_RUNTIME_FLAGS}
+    return canonical(stripped)
 
 
 def now_ms() -> int:
@@ -691,6 +710,7 @@ class RuntimeInputStore:
                                 "invalid_options",
                                 f"child depth exceeds max {self.store.max_spawn_depth}",
                             )
+                        self._validate_agent_child_depth(parent_session, descriptor)
                         changed = await tx.execute(
                             f"INSERT INTO {self.s} ("
                             "session_id,parent_session_id,created_by_session_id,root_session_id,depth,"
@@ -714,6 +734,7 @@ class RuntimeInputStore:
                             if attempt == 0:
                                 raise _TargetAlreadyCreated
                             raise RuntimeRequestError("creation_conflict")
+                        await self._mark_session_has_async_waits_tx(tx, parent_session)
                         await tx.execute(
                             f"INSERT INTO {self.q} ("
                             "session_id,item_id,inbox_version,kind,priority,wake,status,"
@@ -734,10 +755,13 @@ class RuntimeInputStore:
                             "creation_call_ref_json": canonical(call_ref.to_dict()),
                             "creation_tool_call_id": tool_call_id,
                             "start_input_message_id": start.message_id,
-                            "result_route_json": canonical(route),
                             "cancel_propagation": cancel_propagation,
                         }
-                        if any(existing[key] != value for key, value in expected.items()):
+                        if (
+                            any(existing[key] != value for key, value in expected.items())
+                            or _canonical_base_route(existing["result_route_json"])
+                            != _canonical_base_route(canonical(route))
+                        ):
                             raise RuntimeRequestError("creation_conflict")
                         receipt = await self._accept_existing_tx(
                             tx, target, start, req_hash, content, content_bytes,
@@ -831,7 +855,22 @@ class RuntimeInputStore:
                         if any(sp.descriptor.kind == "workflow_driver" for sp in remaining):
                             if not self._can_launch_workflow_driver(parent_row):
                                 raise RuntimeRequestError("forbidden", "execution_role_forbids_workflow")
-                            await self._mark_parent_has_child_workflow_tx(tx, parent_row)
+                        agent_child_specs = [
+                            sp for sp in remaining
+                            if sp.descriptor.kind == "agent"
+                            and not (
+                                isinstance(sp.descriptor.config, Mapping)
+                                and "workflow_node" in sp.descriptor.config
+                            )
+                        ]
+                        for sp in agent_child_specs:
+                            self._validate_agent_child_depth(parent_row, sp.descriptor)
+                        if (
+                            parent_row["parent_session_id"] is not None
+                            and parent_row["session_kind"] == "agent"
+                            and parent_row["result_route_json"]
+                        ):
+                            await self._mark_session_has_async_waits_tx(tx, parent_row)
 
                         database_now = int(parent_row["_db_now"])
                         root_id = str(parent_row["root_session_id"])
@@ -1049,37 +1088,160 @@ class RuntimeInputStore:
         cfg = json.loads(raw_desc).get("config") or {}
         return "workflow_node" not in cfg
 
-    async def _mark_parent_has_child_workflow_tx(self, tx, parent_row) -> None:
-        """Tag a subagent's session-level result_route_json once when it creates a child workflow_driver,
-        so normal non-workflow subagents execute 0 extra SQL in _final_tx."""
-        if parent_row["parent_session_id"] is None or not parent_row["result_route_json"]:
+    @staticmethod
+    def _validate_agent_child_depth(parent_session, descriptor: RuntimeDescriptor) -> None:
+        """Enforce agent stack depth & non-widening invariants on non-workflow_node agent children."""
+        child_cfg = descriptor.config if isinstance(descriptor.config, Mapping) else {}
+        if descriptor.kind != "agent" or "workflow_node" in child_cfg:
             return
-        p_route = json.loads(parent_row["result_route_json"])
-        if isinstance(p_route, dict) and not p_route.get("has_child_workflow"):
-            p_route["has_child_workflow"] = True
+        from power_loop.runtime.execution_roles import (
+            agent_depth_from_facts,
+            max_agent_depth_from_config,
+            normalize_max_agent_depth,
+        )
+
+        parent_cfg = json.loads(parent_session["descriptor_json"]).get("config") or {}
+        if parent_session["session_kind"] != "agent" or "workflow_node" in parent_cfg:
+            raise RuntimeRequestError("forbidden", "execution_role_forbids_subagent")
+        parent_agent_depth = agent_depth_from_facts(
+            parent_session["parent_session_id"], parent_cfg,
+        )
+        max_agent_depth = max_agent_depth_from_config(parent_cfg)
+        expected_child_agent_depth = parent_agent_depth + 1
+        if expected_child_agent_depth > max_agent_depth:
+            raise RuntimeRequestError("forbidden", "execution_role_forbids_subagent")
+        if "max_agent_depth" in child_cfg and child_cfg["max_agent_depth"] is not None:
+            try:
+                req_max = normalize_max_agent_depth(child_cfg["max_agent_depth"])
+            except ValueError as exc:
+                raise RuntimeRequestError("invalid_options", str(exc)) from exc
+            if req_max > max_agent_depth:
+                raise RuntimeRequestError("forbidden", "child cannot widen max_agent_depth")
+        if "agent_depth" in child_cfg and child_cfg["agent_depth"] is not None:
+            raw_depth = child_cfg["agent_depth"]
+            if isinstance(raw_depth, bool):
+                raise RuntimeRequestError("invalid_options", "invalid_agent_depth")
+            try:
+                int(raw_depth)
+            except (TypeError, ValueError) as exc:
+                raise RuntimeRequestError("invalid_options", "invalid_agent_depth") from exc
+        eff_child_depth = agent_depth_from_facts(parent_session["session_id"], child_cfg)
+        if eff_child_depth < expected_child_agent_depth:
+            raise RuntimeRequestError("forbidden", "child cannot lower agent_depth")
+
+    async def _mark_session_has_async_waits_tx(
+        self,
+        tx,
+        session_row,
+        *,
+        mark_timers: bool = False,
+        timer_armed_send_index: int | None = None,
+        awaiting_reply_send_index: int | None = None,
+        awaiting_reply_after_seq: int | None = None,
+    ) -> None:
+        """Lazily tag a child agent session's result_route_json once when it acquires async waits.
+
+        Strictly guarded to non-root child ``agent`` sessions with non-null ``result_route_json``:
+        depth=0 roots (NULL route) and ``workflow_driver`` sessions execute 0 writes.
+        """
+        if (
+            session_row["parent_session_id"] is None
+            or session_row["session_kind"] != "agent"
+            or not session_row["result_route_json"]
+        ):
+            return
+        p_route = json.loads(session_row["result_route_json"])
+        if not isinstance(p_route, dict):
+            return
+        changed = False
+        if not p_route.get("has_async_waits"):
+            p_route["has_async_waits"] = True
+            changed = True
+        if mark_timers and not p_route.get("has_timers"):
+            p_route["has_timers"] = True
+            changed = True
+        if timer_armed_send_index is not None:
+            tsi = int(timer_armed_send_index)
+            if p_route.get("timer_armed_send_index") != tsi:
+                p_route["timer_armed_send_index"] = tsi
+                changed = True
+        if awaiting_reply_send_index is not None:
+            si_int = int(awaiting_reply_send_index)
+            if p_route.get("awaiting_reply_send_index") != si_int:
+                p_route["awaiting_reply_send_index"] = si_int
+                changed = True
+            if awaiting_reply_after_seq is not None:
+                seq_int = int(awaiting_reply_after_seq)
+                if p_route.get("awaiting_reply_after_seq") != seq_int:
+                    p_route["awaiting_reply_after_seq"] = seq_int
+                    changed = True
+        if changed:
             await tx.execute(
                 f"UPDATE {self.s} SET result_route_json=? WHERE session_id=?",
-                (canonical(p_route), parent_row["session_id"]),
+                (canonical(p_route), session_row["session_id"]),
             )
 
-    async def _has_unfinished_child_workflow_tx(self, tx, sid: str, *, has_pending: bool) -> bool:
-        """Return True when a subagent still has a running/queued child workflow_driver or an unconsumed workflow_result."""
-        active_wf = await tx.fetchone(
-            f"SELECT 1 AS present FROM {self.s} "
-            "WHERE parent_session_id=? AND session_kind='workflow_driver' "
-            "AND lifecycle='open' AND execution_state IN ('queued','running') LIMIT 1",
+    async def _has_unfinished_async_waits_tx(
+        self,
+        tx,
+        sid: str,
+        *,
+        next_state: str,
+        route: dict[str, Any],
+        send_index: int,
+        turn_passed: bool = False,
+        max_absorbed_follow_up_seq: int = 0,
+    ) -> bool:
+        """4-condition deadlock-free closure check for child agent ``waiting_continuation``.
+
+        Pure MVCC snapshot reads only (NEVER ``FOR UPDATE`` on children) to preserve global
+        deep-first ``depth DESC, session_id ASC`` lock order.
+        """
+        # Condition 1 (0 SQL): Step 1 atomic lock-row update saw wake_pending_count > 0.
+        if next_state == "queued":
+            return True
+
+        # Condition 2 (1 indexed MVCC SELECT): any open direct child still active, queued,
+        # waking, or itself suspended in waiting_continuation (never match 'delivered'!).
+        active_child = await tx.fetchone(
+            f"SELECT 1 AS present FROM {self.s} c "
+            "WHERE c.parent_session_id=? "
+            "AND c.session_kind IN ('agent','workflow_driver','background') "
+            "AND c.lifecycle='open' "
+            "AND ("
+            "  c.execution_state IN ('queued','running') "
+            "  OR c.wake_pending_count>0 "
+            "  OR EXISTS ("
+            f"    SELECT 1 FROM {self.q} q "
+            "    WHERE q.session_id=c.session_id "
+            "      AND q.status='waiting_continuation' "
+            "      AND q.terminal_status IS NULL"
+            "  )"
+            ") LIMIT 1",
             (sid,),
         )
-        if active_wf is not None:
+        if active_child is not None:
             return True
-        if has_pending:
-            pending_wf_res = await tx.fetchone(
-                f"SELECT 1 AS present FROM {self.q} "
-                "WHERE session_id=? AND status='pending' AND kind='workflow_result' LIMIT 1",
-                (sid,),
+
+        # Condition 3 (only if this child ever created a timer): PK-prefix MVCC check.
+        if route.get("has_timers"):
+            armed_this_send = (
+                route.get("timer_armed_send_index") is not None
+                and int(route["timer_armed_send_index"]) == int(send_index)
             )
-            if pending_wf_res is not None:
+            include_periodic = bool(turn_passed or armed_this_send)
+            if await self.store.has_active_timers_tx(
+                tx, sid, include_periodic=include_periodic,
+            ):
                 return True
+
+        # Condition 4 (0 SQL): blocking ask_agent ended via pass_turn with no reply absorbed yet.
+        awaiting_si = route.get("awaiting_reply_send_index")
+        if turn_passed and awaiting_si is not None and int(awaiting_si) == int(send_index):
+            after_seq = int(route.get("awaiting_reply_after_seq") or 0)
+            if int(max_absorbed_follow_up_seq) <= after_seq:
+                return True
+
         return False
 
     async def create_workflow_session(
@@ -1122,7 +1284,7 @@ class RuntimeInputStore:
                     if is_driver_launch:
                         if not can_launch_driver:
                             raise RuntimeRequestError("forbidden", "execution_role_forbids_workflow")
-                        await self._mark_parent_has_child_workflow_tx(tx, parent_session)
+                        await self._mark_session_has_async_waits_tx(tx, parent_session)
                     elif parent_session["session_kind"] != "workflow_driver" and not can_launch_driver:
                         raise RuntimeRequestError("forbidden", "execution_role_forbids_workflow")
                     if existing is None:
@@ -1174,10 +1336,13 @@ class RuntimeInputStore:
                             "descriptor_hash": sha256_canonical(descriptor),
                             "creation_identity_hash": identity,
                             "start_input_message_id": start.message_id,
-                            "result_route_json": canonical(route),
                             "cancel_propagation": cancel_propagation,
                         }
-                        if any(existing[key] != value for key, value in expected.items()):
+                        if (
+                            any(existing[key] != value for key, value in expected.items())
+                            or _canonical_base_route(existing["result_route_json"])
+                            != _canonical_base_route(canonical(route))
+                        ):
                             raise RuntimeRequestError("creation_conflict")
                         receipt = await self._accept_existing_tx(
                             tx, target, start, req_hash, content, content_bytes,
@@ -2740,6 +2905,8 @@ class RuntimeInputStore:
         write_driver_message: bool = False, tx_hook=None,
         projection: PendingProjection | None = None,
         rounds: int | None = None,
+        turn_passed: bool = False,
+        max_absorbed_follow_up_seq: int = 0,
         _on_committed=None,
     ) -> FinalBatch:
         if consumed is not None:
@@ -2767,6 +2934,8 @@ class RuntimeInputStore:
                         tx_hook=tx_hook,
                         projection=projection,
                         rounds=rounds,
+                        turn_passed=turn_passed,
+                        max_absorbed_follow_up_seq=max_absorbed_follow_up_seq,
                         _fold_conflict_out=fold_conflict_out,
                         _undeliverable_out=undeliverable_out,
                         _driver_events_out=driver_events_out,
@@ -2955,6 +3124,8 @@ class RuntimeInputStore:
         write_driver_message: bool = False, tx_hook=None,
         projection: PendingProjection | None = None,
         rounds: int | None = None,
+        turn_passed: bool = False,
+        max_absorbed_follow_up_seq: int = 0,
         _fold_conflict_out: list[bool] | None = None,
         _undeliverable_out: list[tuple[TargetRef, str, Result, str, str]] | None = None,
         _driver_events_out: list[tuple[str, str, dict[str, Any]]] | None = None,
@@ -3503,33 +3674,64 @@ class RuntimeInputStore:
                         if batch.start_input_message_id else deliver_source_ref
                     )
 
-        awaiting_child_workflow = False
+        awaiting_continuation = False
         deferred_waiting_ids: list[str] = []
+        has_async_flag = bool(
+            route and (route.get("has_async_waits") or route.get("has_child_workflow"))
+        )
         if (
             deliver_parent_sid is not None
             and deliver_res_kind == "agent_result"
             and not is_driver
             and not closed_raced
-            and bool(route and route.get("has_child_workflow"))
+            and has_async_flag
         ):
             if (
                 effective_status == "completed"
                 and not cancel_raced
-                and await self._has_unfinished_child_workflow_tx(tx, sid, has_pending=has_pending)
+                and await self._has_unfinished_async_waits_tx(
+                    tx,
+                    sid,
+                    next_state=next_state,
+                    route=route,
+                    send_index=int(batch.send_index),
+                    turn_passed=turn_passed,
+                    max_absorbed_follow_up_seq=max_absorbed_follow_up_seq,
+                )
             ):
-                awaiting_child_workflow = True
+                awaiting_continuation = True
                 deliver_parent_sid = None
                 deliver_res_kind = None
-            elif int(batch.send_index) > 1:
+            elif int(batch.send_index) > 1 or effective_status != "completed":
                 wrows = await tx.fetchall(
-                    f"SELECT item_id FROM {self.q} "
+                    f"SELECT item_id,reply_to_session_id FROM {self.q} "
                     "WHERE session_id=? AND status='waiting_continuation' "
                     "AND terminal_status IS NULL ORDER BY id ASC",
                     (sid,),
                 )
                 if wrows:
                     deferred_waiting_ids = [str(r["item_id"]) for r in wrows]
-                    deliver_source_ref = InputRef(batch.target.store_id, sid, deferred_waiting_ids[-1])
+                    routed_waiting = [
+                        str(r["item_id"]) for r in wrows
+                        if r["reply_to_session_id"] is not None
+                    ]
+                    chosen_wait_id = routed_waiting[-1] if routed_waiting else deferred_waiting_ids[-1]
+                    deliver_source_ref = InputRef(batch.target.store_id, sid, chosen_wait_id)
+
+        # B4: Auto-cancel any lingering armed/firing timers on a child agent session when it delivers
+        # its final terminal agent_result (or terminates abnormally), preventing ghost double-delivery.
+        if (
+            not awaiting_continuation
+            and not is_driver
+            and route is not None
+            and route.get("has_timers")
+            and (
+                (deliver_parent_sid is not None and deliver_res_kind == "agent_result")
+                or effective_status != "completed"
+                or closed_raced
+            )
+        ):
+            await self.store.cancel_session_timers_tx(tx, (sid,))
 
         if deliver_parent_sid is not None and deliver_res_kind is not None:
             child_wake = 0 if (effective_cancel_by == "subtree" or subtree_raced) else 1
@@ -3688,7 +3890,7 @@ class RuntimeInputStore:
             and not is_driver
             and (delivery_error is not None or len(consumed_refs) > 1)
         )
-        if awaiting_child_workflow and consumed_refs:
+        if awaiting_continuation and consumed_refs:
             c_ids_wait = [ref.message_id for ref in consumed_refs]
             c_ph_wait = ",".join("?" for _ in c_ids_wait)
             await tx.execute(
@@ -3707,6 +3909,17 @@ class RuntimeInputStore:
                 if wid not in merged_chain:
                     merged_chain.append(wid)
             target_chain_ids = tuple(merged_chain)
+        if target_chain_ids and not is_driver and (
+            effective_status != "completed"
+            or delivery_error is not None
+            or effective_cancel_by is not None
+            or result_json is not None
+        ):
+            merged_abnormal = list(target_chain_ids)
+            for ref in consumed_refs:
+                if ref.message_id not in merged_abnormal:
+                    merged_abnormal.append(ref.message_id)
+            target_chain_ids = tuple(merged_abnormal)
         if target_chain_ids:
             ph = ",".join("?" for _ in target_chain_ids)
             await tx.execute(
@@ -5325,12 +5538,37 @@ class RuntimeInputStore:
     async def _collect_active_descendants(
         self, tx, *, session_id: str, root_session_id: str, target_depth: int,
         only_linked: bool = True, include_independent_drivers: bool = False,
+        include_waiting_and_timers: bool = True,
     ) -> list[tuple[str, int, bool]]:
-        """Bounded active-only subtree scan using ``idx_sessions_root`` (0 idle rows scanned!)."""
+        """Bounded active/waiting/timer-bearing subtree scan (covers idle waiting_continuation & timers)."""
+        if include_waiting_and_timers:
+            timer_prefix_r = self.store._timer_key_prefix_sql(alias="r")
+            timer_status_r = self.store._timer_json_field("status", alias="r")
+            state_filter = (
+                "AND ("
+                "  execution_state IN ('queued','running') "
+                "  OR EXISTS ("
+                f"    SELECT 1 FROM {self.q} q "
+                f"    WHERE q.session_id={self.s}.session_id "
+                "      AND q.status='waiting_continuation' "
+                "      AND q.terminal_status IS NULL"
+                "  ) "
+                "  OR ("
+                "    session_kind='agent' AND EXISTS ("
+                f"      SELECT 1 FROM {self.store.t.session_runtime_state} r "
+                f"      WHERE r.session_id={self.s}.session_id "
+                f"        AND {timer_prefix_r} "
+                f"        AND {timer_status_r} IN ('armed','firing')"
+                "    )"
+                "  )"
+                ")"
+            )
+        else:
+            state_filter = "AND execution_state IN ('queued','running')"
         active_rows = await tx.fetchall(
             "SELECT session_id,parent_session_id,depth,send_index,ready_item_json,"
             f"cancel_propagation,session_kind FROM {self.s} "
-            "WHERE root_session_id=? AND execution_state IN ('queued','running')",
+            f"WHERE root_session_id=? AND lifecycle IN ('open','suspended') {state_filter}",
             (root_session_id,),
         )
         if session_id == root_session_id and not only_linked:
@@ -5382,6 +5620,43 @@ class RuntimeInputStore:
                     str(r["session_id"]), int(r["depth"]),
                     int(r["send_index"]) == 0 and bool(r["ready_item_json"]),
                 ))
+        return result
+
+    async def _collect_open_descendants_bfs(
+        self, tx, *, session_id: str, only_linked: bool = False,
+    ) -> list[tuple[str, int, bool]]:
+        """Level-by-level BFS over ``idx_sessions_parent`` collecting ALL open/suspended descendants
+        (traversing through already-closed intermediate nodes so deeper open descendants and their
+        timers are never missed)."""
+        frontier: list[str] = [session_id]
+        visited: set[str] = {session_id}
+        result: list[tuple[str, int, bool]] = []
+        max_levels = int(self.store.max_spawn_depth) + 4
+        for _ in range(max_levels):
+            if not frontier:
+                break
+            ph = ",".join("?" for _ in frontier)
+            rows = await tx.fetchall(
+                "SELECT session_id,depth,lifecycle,send_index,ready_item_json,cancel_propagation "
+                f"FROM {self.s} WHERE parent_session_id IN ({ph})",
+                tuple(frontier),
+            )
+            next_frontier: list[str] = []
+            for r in rows:
+                cid = str(r["session_id"])
+                if cid in visited:
+                    continue
+                if only_linked and r["cancel_propagation"] != "linked":
+                    continue
+                visited.add(cid)
+                next_frontier.append(cid)
+                if r["lifecycle"] in ("open", "suspended"):
+                    result.append((
+                        cid,
+                        int(r["depth"]),
+                        int(r["send_index"]) == 0 and bool(r["ready_item_json"]),
+                    ))
+            frontier = next_frontier
         return result
 
     async def cancel(
@@ -5494,7 +5769,7 @@ class RuntimeInputStore:
                             if (
                                 str(drow["root_session_id"]) != str(state["root_session_id"])
                                 or int(drow["depth"]) != expected_depth[d_sid]
-                                or drow["execution_state"] not in ("queued", "running")
+                                or drow["lifecycle"] not in ("open", "suspended")
                             ):
                                 raise _SubtreeChangedRetry()
                             if int(drow["send_index"]) == 0 and bool(drow["ready_item_json"]):
@@ -5557,6 +5832,16 @@ class RuntimeInputStore:
                             "AND delivered_send_index=1 AND terminal_status IS NULL",
                             tuple(prestaged_desc),
                         )
+
+                    if not isinstance(ref, InputRef):
+                        timer_sids = [
+                            d_sid for d_sid, drow in locked_desc.items()
+                            if drow["session_kind"] == "agent"
+                        ]
+                        if state["session_kind"] == "agent":
+                            timer_sids.append(target.session_id)
+                        if timer_sids:
+                            await self.store.cancel_session_timers_tx(tx, timer_sids)
 
                     # Design 217 §5.3: human stop on a child/driver notifies root_session_id
                     # with wake=0 system_notice keyed by sys_stop_{session_id}_c{new_cancel_seq}.
@@ -5725,6 +6010,7 @@ class RuntimeInputStore:
         pending_rows = [r for r in unfinished if r["status"] == "pending" and r["item_id"] not in skip]
         waiting_by_item = {r["item_id"]: r for r in unfinished if r["status"] == "waiting_continuation"}
         changed = 0
+        voided_pending = 0
         voided_bytes = 0
         voided_wake = 0
         for row in pending_rows:
@@ -5792,6 +6078,7 @@ class RuntimeInputStore:
             )
             changed += affected
             if affected:
+                voided_pending += affected
                 voided_bytes += int(row["content_bytes"])
                 voided_wake += int(row["wake"])
                 completed_refs.append(rec.ref)
@@ -5912,13 +6199,10 @@ class RuntimeInputStore:
                 "WHERE session_id=? AND item_id=? AND status='delivered' AND delivered_send_index=1",
                 (cancel_by, reason, delivery_error, sid, ready["item_id"]),
             )
-            prestaged_voided = affected
             changed += affected
             if affected:
                 voided_wake += 1
                 completed_refs.append(pre_ref)
-        else:
-            prestaged_voided = 0
 
         if not pending_rows and not is_prestaged and route is not None:
             start = await self.input(tx, InputRef(**route["input_ref"]))
@@ -5929,10 +6213,9 @@ class RuntimeInputStore:
                 )
 
         if state["execution_state"] == "queued" or changed > 0:
-            # Deduct ONLY the rows actually voided in this step relative to the live locked
-            # sessions row, preserving any wake=0 receipts delivered by deeper descendants
-            # earlier in the same subtree-cancel transaction.
-            voided_pending = max(0, changed - prestaged_voided)
+            # Deduct ONLY the pending rows actually voided in this step relative to the live locked
+            # sessions row (never subtracting waiting_continuation or prestaged rows from pending_count),
+            # preserving any wake=0 receipts delivered by deeper descendants earlier in the same tx.
             await tx.execute(
                 f"UPDATE {self.s} SET "
                 "execution_state=CASE WHEN lifecycle='open' AND (wake_pending_count-?)>0 "
@@ -6575,6 +6858,7 @@ class RuntimeInputStore:
         inflight: str = "abort",
         subtree: str = "none",
         reason: str | None = None,
+        close_descendants: bool = False,
         _with_effects: bool = False,
     ):
         """Unified session lifecycle state machine ('open' | 'suspended' | 'closed').
@@ -6682,14 +6966,27 @@ class RuntimeInputStore:
                     desc_by_depth: dict[int, list[str]] = {}
                     expected_depth: dict[str, int] = {}
                     target_depth_snap = int(session["depth"])
+                    use_full_bfs = (
+                        lifecycle == "closed"
+                        and close_descendants
+                        and subtree in ("linked", "all")
+                    )
                     if subtree in ("linked", "all"):
-                        active_desc = await self._collect_active_descendants(
-                            tx,
-                            session_id=sid,
-                            root_session_id=str(session["root_session_id"]),
-                            target_depth=target_depth_snap,
-                            only_linked=(subtree == "linked"),
-                        )
+                        if use_full_bfs:
+                            active_desc = await self._collect_open_descendants_bfs(
+                                tx,
+                                session_id=sid,
+                                only_linked=(subtree == "linked"),
+                            )
+                        else:
+                            active_desc = await self._collect_active_descendants(
+                                tx,
+                                session_id=sid,
+                                root_session_id=str(session["root_session_id"]),
+                                target_depth=target_depth_snap,
+                                only_linked=(subtree == "linked"),
+                                include_waiting_and_timers=(lifecycle != "suspended"),
+                            )
                         for d_sid, d_val, _d_pre in active_desc:
                             expected_depth[d_sid] = d_val
                             desc_by_depth.setdefault(d_val, []).append(d_sid)
@@ -6706,7 +7003,8 @@ class RuntimeInputStore:
                         ph = ",".join("?" for _ in lvl_ids)
                         lrows = await tx.fetchall(
                             f"SELECT session_id,parent_session_id,root_session_id,depth,"
-                            f"execution_state,send_index,ready_item_json,cancel_propagation "
+                            f"lifecycle,session_kind,execution_state,send_index,"
+                            f"ready_item_json,cancel_propagation "
                             f"FROM {self.s} WHERE session_id IN ({ph}) "
                             f"ORDER BY session_id ASC{lock_suffix}",
                             tuple(lvl_ids),
@@ -6719,9 +7017,8 @@ class RuntimeInputStore:
                     if locked["lifecycle"] in ("closing", "closed") and lifecycle != "closed":
                         raise RuntimeRequestError("session_closed")
 
-                    # Step C (Verify under locks): check target topology, re-scan active descendants
-                    # via idx_sessions_root, and verify EVERY locked candidate is still active and
-                    # still belongs to this subtree. Any mismatch rolls back with 0 writes and retries!
+                    # Step C (Verify under locks): check target topology, re-scan descendants,
+                    # and verify EVERY locked candidate still matches live topology.
                     prestaged_descendants: list[str] = []
                     if subtree in ("linked", "all"):
                         if (
@@ -6730,13 +7027,21 @@ class RuntimeInputStore:
                             or len(locked_desc) != len(expected_depth)
                         ):
                             raise _SubtreeChangedRetry()
-                        recheck = await self._collect_active_descendants(
-                            tx,
-                            session_id=sid,
-                            root_session_id=str(locked["root_session_id"]),
-                            target_depth=int(locked["depth"]),
-                            only_linked=(subtree == "linked"),
-                        )
+                        if use_full_bfs:
+                            recheck = await self._collect_open_descendants_bfs(
+                                tx,
+                                session_id=sid,
+                                only_linked=(subtree == "linked"),
+                            )
+                        else:
+                            recheck = await self._collect_active_descendants(
+                                tx,
+                                session_id=sid,
+                                root_session_id=str(locked["root_session_id"]),
+                                target_depth=int(locked["depth"]),
+                                only_linked=(subtree == "linked"),
+                                include_waiting_and_timers=(lifecycle != "suspended"),
+                            )
                         recheck_ids = {d_sid for d_sid, _, _ in recheck}
                         if recheck_ids != set(locked_desc.keys()):
                             raise _SubtreeChangedRetry()
@@ -6744,7 +7049,7 @@ class RuntimeInputStore:
                             if (
                                 str(drow["root_session_id"]) != str(locked["root_session_id"])
                                 or int(drow["depth"]) != expected_depth[d_sid]
-                                or drow["execution_state"] not in ("queued", "running")
+                                or drow["lifecycle"] not in ("open", "suspended")
                             ):
                                 raise _SubtreeChangedRetry()
                             if int(drow["send_index"]) == 0 and bool(drow["ready_item_json"]):
@@ -6752,17 +7057,40 @@ class RuntimeInputStore:
                         for d_val in sorted(desc_by_depth, reverse=True):
                             descendants.extend(desc_by_depth[d_val])
 
-                    # Step D (Verified writes): cancel ONLY verified locked active descendants
+                    # Step D (Verified writes): cancel/close ONLY verified locked descendants
                     for d_val in sorted(desc_by_depth, reverse=True):
                         lvl_ids = desc_by_depth[d_val]
                         ph = ",".join("?" for _ in lvl_ids)
-                        await tx.execute(
-                            f"UPDATE {self.s} SET cancel_seq=cancel_seq+1,cancel_by='subtree',"
-                            f"cancel_reason=?,updated_at={now_sql} "
-                            f"WHERE session_id IN ({ph}) AND root_session_id=? "
-                            "AND execution_state IN ('queued','running')",
-                            (eff_reason, *lvl_ids, str(locked["root_session_id"])),
-                        )
+                        if use_full_bfs:
+                            if inflight == "abort":
+                                await tx.execute(
+                                    f"UPDATE {self.s} SET lifecycle='closed',"
+                                    "cancel_seq=CASE WHEN execution_state IN ('queued','running') THEN cancel_seq+1 ELSE cancel_seq END,"
+                                    "cancel_by=CASE WHEN execution_state IN ('queued','running') THEN 'subtree' ELSE cancel_by END,"
+                                    "cancel_reason=CASE WHEN execution_state IN ('queued','running') THEN ? ELSE cancel_reason END,"
+                                    "execution_state=CASE WHEN execution_state='queued' THEN 'idle' ELSE execution_state END,"
+                                    "wake_pending_count=0,pending_count=0,pending_bytes=0,ready_item_json=NULL,"
+                                    f"updated_at={now_sql} "
+                                    f"WHERE session_id IN ({ph}) AND root_session_id=?",
+                                    (eff_reason, *lvl_ids, str(locked["root_session_id"])),
+                                )
+                            else:
+                                await tx.execute(
+                                    f"UPDATE {self.s} SET lifecycle='closed',"
+                                    "execution_state=CASE WHEN execution_state='queued' THEN 'idle' ELSE execution_state END,"
+                                    "wake_pending_count=0,pending_count=0,pending_bytes=0,ready_item_json=NULL,"
+                                    f"updated_at={now_sql} "
+                                    f"WHERE session_id IN ({ph}) AND root_session_id=?",
+                                    (*lvl_ids, str(locked["root_session_id"])),
+                                )
+                        else:
+                            await tx.execute(
+                                f"UPDATE {self.s} SET cancel_seq=cancel_seq+1,cancel_by='subtree',"
+                                f"cancel_reason=?,updated_at={now_sql} "
+                                f"WHERE session_id IN ({ph}) AND root_session_id=? "
+                                "AND execution_state IN ('queued','running')",
+                                (eff_reason, *lvl_ids, str(locked["root_session_id"])),
+                            )
 
                     if lifecycle == "suspended":
                         if inflight == "abort":
@@ -6807,23 +7135,83 @@ class RuntimeInputStore:
 
                     if descendants:
                         ph = ",".join("?" for _ in descendants)
-                        if prestaged_descendants:
-                            pre_ph = ",".join("?" for _ in prestaged_descendants)
-                            await tx.execute(
-                                f"UPDATE {self.q} SET cancel_by='subtree' "
-                                f"WHERE (session_id IN ({ph}) AND status='pending') "
-                                f"OR (session_id IN ({pre_ph}) AND status='delivered' "
-                                "AND delivered_send_index=1 AND terminal_status IS NULL)",
-                                (*descendants, *prestaged_descendants),
-                            )
+                        if use_full_bfs:
+                            if prestaged_descendants:
+                                pre_ph = ",".join("?" for _ in prestaged_descendants)
+                                d_void_rows = await tx.fetchall(
+                                    f"SELECT session_id,item_id FROM {self.q} "
+                                    f"WHERE (session_id IN ({ph}) AND status='pending') "
+                                    f"OR (session_id IN ({pre_ph}) AND status='delivered' "
+                                    "AND delivered_send_index=1 AND terminal_status IS NULL)",
+                                    (*descendants, *prestaged_descendants),
+                                )
+                                await tx.execute(
+                                    f"UPDATE {self.q} SET status='void',terminal_status='cancelled',"
+                                    "cancel_by='subtree',error_code='session_closed',error_detail=?,"
+                                    f"delivered_send_index=NULL,delivered_seq=NULL,delivered_at=NULL,completed_at={now_sql} "
+                                    f"WHERE (session_id IN ({ph}) AND status='pending') "
+                                    f"OR (session_id IN ({pre_ph}) AND status='delivered' "
+                                    "AND delivered_send_index=1 AND terminal_status IS NULL)",
+                                    (eff_reason, *descendants, *prestaged_descendants),
+                                )
+                            else:
+                                d_void_rows = await tx.fetchall(
+                                    f"SELECT session_id,item_id FROM {self.q} "
+                                    f"WHERE session_id IN ({ph}) AND status='pending'",
+                                    tuple(descendants),
+                                )
+                                await tx.execute(
+                                    f"UPDATE {self.q} SET status='void',terminal_status='cancelled',"
+                                    "cancel_by='subtree',error_code='session_closed',error_detail=?,"
+                                    f"completed_at={now_sql} "
+                                    f"WHERE session_id IN ({ph}) AND status='pending'",
+                                    (eff_reason, *descendants),
+                                )
+                            for dvr in d_void_rows:
+                                completed_refs.append(InputRef(target.store_id, str(dvr["session_id"]), dvr["item_id"]))
+                            if inflight == "abort":
+                                for d_sid in descendants:
+                                    if locked_desc[d_sid]["execution_state"] == "running":
+                                        stopped_map[d_sid] = "subtree"
                         else:
-                            await tx.execute(
-                                f"UPDATE {self.q} SET cancel_by='subtree' "
-                                f"WHERE session_id IN ({ph}) AND status='pending'",
+                            if prestaged_descendants:
+                                pre_ph = ",".join("?" for _ in prestaged_descendants)
+                                await tx.execute(
+                                    f"UPDATE {self.q} SET cancel_by='subtree' "
+                                    f"WHERE (session_id IN ({ph}) AND status='pending') "
+                                    f"OR (session_id IN ({pre_ph}) AND status='delivered' "
+                                    "AND delivered_send_index=1 AND terminal_status IS NULL)",
+                                    (*descendants, *prestaged_descendants),
+                                )
+                            else:
+                                await tx.execute(
+                                    f"UPDATE {self.q} SET cancel_by='subtree' "
+                                    f"WHERE session_id IN ({ph}) AND status='pending'",
+                                    tuple(descendants),
+                                )
+                            for d_sid in descendants:
+                                if locked_desc[d_sid]["execution_state"] in ("queued", "running"):
+                                    stopped_map[d_sid] = "subtree"
+                        if lifecycle == "closed":
+                            d_wait_rows = await tx.fetchall(
+                                f"SELECT session_id,item_id FROM {self.q} "
+                                f"WHERE session_id IN ({ph}) AND status='waiting_continuation' "
+                                "AND terminal_status IS NULL",
                                 tuple(descendants),
                             )
-                        for d_sid in descendants:
-                            stopped_map[d_sid] = "subtree"
+                            if d_wait_rows:
+                                await tx.execute(
+                                    f"UPDATE {self.q} SET status='delivered',terminal_status='cancelled',"
+                                    "cancel_by='subtree',error_code='session_closed',error_detail=?,"
+                                    f"result_send_index=delivered_send_index,completed_at={now_sql} "
+                                    f"WHERE session_id IN ({ph}) AND status='waiting_continuation' "
+                                    "AND terminal_status IS NULL",
+                                    (eff_reason, *descendants),
+                                )
+                                for dwr in d_wait_rows:
+                                    completed_refs.append(
+                                        InputRef(target.store_id, str(dwr["session_id"]), dwr["item_id"])
+                                    )
 
                     if lifecycle == "closed":
                         target_is_prestaged = int(locked["send_index"]) == 0 and bool(locked["ready_item_json"])
@@ -6856,6 +7244,30 @@ class RuntimeInputStore:
                             )
                         for vr in void_rows:
                             completed_refs.append(InputRef(target.store_id, sid, vr["item_id"]))
+                        t_wait_rows = await tx.fetchall(
+                            f"SELECT item_id FROM {self.q} WHERE session_id=? "
+                            "AND status='waiting_continuation' AND terminal_status IS NULL",
+                            (sid,),
+                        )
+                        if t_wait_rows:
+                            await tx.execute(
+                                f"UPDATE {self.q} SET status='delivered',terminal_status='cancelled',"
+                                "cancel_by='removed',error_code='session_closed',error_detail=?,"
+                                f"result_send_index=delivered_send_index,completed_at={now_sql} "
+                                "WHERE session_id=? AND status='waiting_continuation' "
+                                "AND terminal_status IS NULL",
+                                (eff_reason, sid),
+                            )
+                            for twr in t_wait_rows:
+                                completed_refs.append(InputRef(target.store_id, sid, twr["item_id"]))
+                        agent_timer_sids = [
+                            d_sid for d_sid, drow in locked_desc.items()
+                            if drow["session_kind"] == "agent"
+                        ]
+                        if locked["session_kind"] == "agent":
+                            agent_timer_sids.append(sid)
+                        if agent_timer_sids:
+                            await self.store.cancel_session_timers_tx(tx, agent_timer_sids)
 
                     post_exec = (
                         "idle" if locked["execution_state"] == "queued"

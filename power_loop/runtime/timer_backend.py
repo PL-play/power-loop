@@ -86,14 +86,16 @@ class StoreTimerBackend:
             raise RuntimeRequestError('invalid_options', 'note and positive interval required')
         due = due_at_ms if due_at_ms is not None else int(time.time()*1000 + delay_s*1000)
         # Creation and the live-timer limit share the existing session-state lock.
+        if source.actor.session_id is not None and source.actor.session_id != source.session_id:
+            raise RuntimeRequestError('forbidden', 'sessions may only schedule timers for themselves')
         async with self.store._db.transaction() as tx:
             await self.store._db.dialect.lock_state(tx, self.store.t.sessions, source.session_id)
             row = await self._authorize(source, tx)
             if row['lifecycle'] != 'open':
                 raise RuntimeRequestError('session_closed')
-            if (row['parent_session_id'] is not None or row['created_by_session_id'] is not None
-                    or row['session_kind'] != 'agent'):
-                raise RuntimeRequestError('forbidden', 'only main agents may schedule timers')
+            desc_cfg = json.loads(row['descriptor_json']).get('config') or {}
+            if row['session_kind'] != 'agent' or 'workflow_node' in desc_cfg:
+                raise RuntimeRequestError('forbidden', 'only non-workflow agent sessions may schedule timers')
             if source.operation_id:
                 existing = await self.store.find_timer_by_operation_id(
                     source.session_id, source.operation_id, reader=tx,
@@ -102,7 +104,7 @@ class StoreTimerBackend:
                     return existing
             if len(await self.store.list_timers(source.session_id, reader=tx)) >= 10:
                 raise RuntimeRequestError('timer_limit_reached')
-            return await self.store.create_timer(
+            created = await self.store.create_timer(
                 source.session_id,
                 due_at=due,
                 note=note.strip(),
@@ -111,6 +113,15 @@ class StoreTimerBackend:
                 _check_operation_id=False,
                 tx=tx,
             )
+            if row['parent_session_id'] is not None and row['result_route_json']:
+                from power_loop.agent.runtime_store import RuntimeInputStore
+                await RuntimeInputStore(self.store)._mark_session_has_async_waits_tx(
+                    tx,
+                    row,
+                    mark_timers=True,
+                    timer_armed_send_index=(int(row['send_index']) if interval_s is not None else None),
+                )
+            return created
 
     async def list(self, source, *, statuses=('armed', 'firing')):
         await self._authorize(source, self.store._db)

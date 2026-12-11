@@ -168,10 +168,12 @@ class RuntimeClient:
 
     async def cancel(
         self, ref, *, actor, scope="self", reason="cancelled", cancel_by: str | None = None,
+        only_linked: bool = True,
     ) -> Receipt:
         self._require_open()
         receipt, activations, completed_refs, stopped_descendants = await self.inputs.cancel(
             ref, actor=actor, scope=scope, reason=reason, cancel_by=cancel_by,
+            only_linked=only_linked,
             _with_activation=True, _with_stopped=True,
         )
         target = receipt.target
@@ -224,11 +226,12 @@ class RuntimeClient:
 
     async def set_lifecycle(
         self, target, lifecycle, *, actor, inflight="abort", subtree="none", reason=None,
+        close_descendants: bool = False,
     ):
         self._require_open()
         status, stopped_map, completed_refs = await self.inputs.set_lifecycle(
             target, lifecycle, actor=actor, inflight=inflight, subtree=subtree,
-            reason=reason, _with_effects=True,
+            reason=reason, close_descendants=close_descendants, _with_effects=True,
         )
         eff_reason = reason or ("removed" if lifecycle == "closed" else lifecycle)
         if status.need_wake:

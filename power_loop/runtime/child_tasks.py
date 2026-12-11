@@ -44,7 +44,12 @@ async def tool_actor(loop):
 async def create(loop, spec, task, *, on_created=None):
     from power_loop.core.agent_context import get_effective_tools
 
-    from .execution_roles import require_orchestration, role_tools
+    from .execution_roles import (
+        agent_depth_from_facts,
+        max_agent_depth_from_config,
+        require_orchestration,
+        role_tools,
+    )
     from .spec import _child_config
 
     await require_orchestration(loop, "subagent")
@@ -56,7 +61,14 @@ async def create(loop, spec, task, *, on_created=None):
         host["next_child"] += 1
     binding, actor = await tool_actor(loop)
     parent = TargetRef(loop.store.store_id, actor.session_id)
-    parent_descriptor = loop._runtime_worker_context.descriptor
+    parent_ctx = loop._runtime_worker_context
+    parent_descriptor = parent_ctx.descriptor
+    parent_cfg = plain(parent_descriptor.config)
+    parent_agent_depth = agent_depth_from_facts(parent_ctx.parent_session_id, parent_cfg)
+    max_agent_depth = max_agent_depth_from_config(parent_cfg)
+    child_agent_depth = parent_agent_depth + 1
+    if child_agent_depth > max_agent_depth:
+        raise ValueError("execution_role_forbids_subagent")
     names = list(loop.tool_registry.names()) if loop.tool_registry else []
     effective = get_effective_tools()
     allowed = [name for name in names if effective is None or name in effective]
@@ -68,13 +80,21 @@ async def create(loop, spec, task, *, on_created=None):
             if missing:
                 raise RuntimeRequestError("forbidden", "child tools exceed the current tool grant")
             allowed = list(spec.tools)
-    allowed = role_tools(allowed, "subagent", registry=loop.tool_registry)
+    allowed = role_tools(
+        allowed,
+        "subagent",
+        registry=loop.tool_registry,
+        agent_depth=child_agent_depth,
+        max_agent_depth=max_agent_depth,
+    )
     config = _child_config(spec, loop)
     options = RequestOptions(tools=allowed, **{name: getattr(config, name) for name in (
         "model", "temperature", "max_tokens", "max_rounds", "max_tokens_per_run",
         "system_prompt", "response_format")})
     descriptor = replace(parent_descriptor, config={
-        **plain(parent_descriptor.config),
+        **parent_cfg,
+        "agent_depth": child_agent_depth,
+        "max_agent_depth": max_agent_depth,
         "child_spec": asdict(spec),
         "child_options": plain(options),
     })

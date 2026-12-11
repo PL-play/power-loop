@@ -216,7 +216,7 @@ def register_spawn_agent(
         handler = _configured_handler
 
     registry.register(definition, FunctionRuntimeTool(
-        handler, ToolRuntimeContract("sdk.subagent", background_allowed=False, allowed_roles=("main",)),
+        handler, ToolRuntimeContract("sdk.subagent", background_allowed=False, allowed_roles=("main", "subagent")),
         policy=lambda arguments: ToolDispatchPolicy(native_admitted=True), formatter=result_view,
     ), overwrite=overwrite)
 

@@ -313,7 +313,10 @@ def _child_config(spec: AgentSpec, parent_loop: Any) -> AgentLoopConfig:
             )
 
     # The host factory may adjust context/model settings, not widen delegation.
-    return replace(child_config, delegation_policy="single_level")
+    parent_policy = getattr(parent_config, "delegation_policy", "single_level")
+    if parent_policy not in ("single_level", "bounded_depth"):
+        parent_policy = "single_level"
+    return replace(child_config, delegation_policy=parent_policy)
 
 
 

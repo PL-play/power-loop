@@ -51,7 +51,7 @@ from power_loop.runtime.store.types import (
 )
 
 DEFAULT_TABLE_PREFIX = "pl_"
-DEFAULT_MAX_SPAWN_DEPTH = 5
+DEFAULT_MAX_SPAWN_DEPTH = 16
 
 
 @dataclass(frozen=True)
@@ -1979,15 +1979,25 @@ class SessionStore:
         from .closing import delete_sessions
         return await delete_sessions(self, session_id, cascade=cascade, limit=limit, resource_guard=resource_guard)
 
-    # Normal timers and notes share the existing runtime-state table in schema 17.
-    def _json_field(self, name, *, number=False):
+    # Normal timers and notes share the existing runtime-state table in schema 18.
+    def _timer_key_prefix_sql(self, *, alias: str = "") -> str:
+        col = f"{alias}.state_key" if alias else "state_key"
+        if self._db.dialect.name == "postgres":
+            # PG glibc en_US.UTF-8 UCA collation ignores ':'/';' at primary weight, so '< timer;'
+            # would match 0 rows; LIKE 'timer:%' with text_pattern_ops does bytewise B-tree range scan.
+            return f"{col} LIKE 'timer:%'"
+        # SQLite (BINARY) and MySQL (utf8mb4_bin) use bytewise B-tree range scan on >= / <.
+        return f"{col} >= 'timer:' AND {col} < 'timer;'"
+
+    def _json_field(self, name, *, number=False, alias: str = ""):
+        col = f"{alias}.value_json" if alias else "value_json"
         dialect = self._db.dialect.name
         if dialect == 'postgres':
-            value = f"(CAST(value_json AS JSONB)->>'{name}')"
+            value = f"(CAST({col} AS JSONB)->>'{name}')"
         elif dialect == 'mysql':
-            value = f"JSON_UNQUOTE(JSON_EXTRACT(value_json,'$.{name}'))"
+            value = f"JSON_UNQUOTE(JSON_EXTRACT({col},'$.{name}'))"
         else:
-            value = f"json_extract(value_json,'$.{name}')"
+            value = f"json_extract({col},'$.{name}')"
         return f"CAST({value} AS {'SIGNED' if dialect == 'mysql' else 'BIGINT'})" if number else value
 
     async def _put_aux(self, tx, sid, key, value):
@@ -2010,15 +2020,73 @@ class SessionStore:
             updated_at=int(value['updated_at']),
         )
 
-    def _timer_json_field(self, name: str, *, number: bool = False) -> str:
-        return f"(CASE WHEN state_key LIKE 'timer:%' THEN {self._json_field(name, number=number)} END)"
+    def _timer_json_field(self, name: str, *, number: bool = False, alias: str = "") -> str:
+        return (
+            f"(CASE WHEN {self._timer_key_prefix_sql(alias=alias)} "
+            f"THEN {self._json_field(name, number=number, alias=alias)} END)"
+        )
+
+    async def has_active_timers_tx(
+        self, tx, session_id: str, *, include_periodic: bool = True,
+    ) -> bool:
+        """Pure MVCC primary-key prefix check for any armed/firing timer on ``session_id``.
+
+        When ``include_periodic=False`` (natural turn completion without ``pass_turn`` on a
+        later send), only one-shot timers (``interval_s is None``) suspend completion; leftover
+        periodic timers are auto-cancelled on terminal delivery instead of looping forever.
+        """
+        if include_periodic:
+            row = await tx.fetchone(
+                f"SELECT 1 AS present FROM {self.t.session_runtime_state} "
+                f"WHERE session_id=? AND {self._timer_key_prefix_sql()} "
+                f"AND {self._timer_json_field('status')} IN ('armed','firing') LIMIT 1",
+                (session_id,),
+            )
+            return row is not None
+        rows = await tx.fetchall(
+            f"SELECT value_json FROM {self.t.session_runtime_state} "
+            f"WHERE session_id=? AND {self._timer_key_prefix_sql()} "
+            f"AND {self._timer_json_field('status')} IN ('armed','firing')",
+            (session_id,),
+        )
+        return any(_loads(row["value_json"]).get("interval_s") is None for row in rows)
+
+    async def cancel_session_timers_tx(self, tx, session_ids) -> int:
+        """Cancel all armed/firing timers across ``session_ids`` inside the caller's transaction."""
+        sids = tuple(dict.fromkeys(str(s) for s in session_ids if s))
+        if not sids:
+            return 0
+        ph = ",".join("?" for _ in sids)
+        rows = await tx.fetchall(
+            f"SELECT session_id,state_key,value_json FROM {self.t.session_runtime_state} "
+            f"WHERE session_id IN ({ph}) AND {self._timer_key_prefix_sql()} "
+            f"AND {self._timer_json_field('status')} IN ('armed','firing')",
+            sids,
+        )
+        if not rows:
+            return 0
+        now = _now_ms()
+        cancelled = 0
+        for row in rows:
+            value = _loads(row["value_json"])
+            if value.get("status") not in ("armed", "firing"):
+                continue
+            value["status"] = "cancelled"
+            value["updated_at"] = now
+            affected = await tx.execute(
+                f"UPDATE {self.t.session_runtime_state} SET value_json=?,updated_at=? "
+                "WHERE session_id=? AND state_key=?",
+                (_dumps(value), now, row["session_id"], row["state_key"]),
+            )
+            cancelled += int(affected or 0)
+        return cancelled
 
     async def find_timer_by_operation_id(self, session_id, operation_id, *, reader=None):
         if not operation_id:
             return None
         row = await (reader or self._db).fetchone(
             f"SELECT value_json FROM {self.t.session_runtime_state} "
-            f"WHERE session_id=? AND state_key LIKE 'timer:%' "
+            f"WHERE session_id=? AND {self._timer_key_prefix_sql()} "
             f"AND {self._timer_json_field('operation_id')}=? LIMIT 1",
             (session_id, str(operation_id)),
         )
@@ -2047,7 +2115,7 @@ class SessionStore:
         last_seq = int(_loads(seq_row['value_json']).get('last_timer_id', 0)) if seq_row is not None else 0
         row = await tx.fetchone(
             f"SELECT COALESCE(MAX({self._timer_json_field('timer_id', number=True)}),0) AS id "
-            f"FROM {self.t.session_runtime_state} WHERE session_id=? AND state_key LIKE 'timer:%'",
+            f"FROM {self.t.session_runtime_state} WHERE session_id=? AND {self._timer_key_prefix_sql()}",
             (session_id,),
         )
         now = _now_ms()
@@ -2072,7 +2140,7 @@ class SessionStore:
             return []
         rows = await (reader or self._db).fetchall(
             f"SELECT value_json FROM {self.t.session_runtime_state} "
-            f"WHERE session_id=? AND state_key LIKE 'timer:%' "
+            f"WHERE session_id=? AND {self._timer_key_prefix_sql()} "
             f"AND {self._timer_json_field('status')} IN ({','.join('?' for _ in statuses)}) "
             f"ORDER BY {self._timer_json_field('due_at', number=True)}",
             (session_id, *statuses),
@@ -2082,7 +2150,7 @@ class SessionStore:
     async def due_timers(self, *, now=None, limit=50):
         rows = await self._db.fetchall(
             f"SELECT value_json FROM {self.t.session_runtime_state} "
-            f"WHERE state_key LIKE 'timer:%' "
+            f"WHERE {self._timer_key_prefix_sql()} "
             f"AND {self._timer_json_field('status')}='armed' "
             f"AND {self._timer_json_field('due_at', number=True)}<=? "
             f"ORDER BY {self._timer_json_field('due_at', number=True)} LIMIT ?",
@@ -2135,7 +2203,7 @@ class SessionStore:
     async def recover_stale_firing_timers(self, *, older_than_ms, limit=50):
         rows = await self._db.fetchall(
             f"SELECT session_id,value_json FROM {self.t.session_runtime_state} "
-            f"WHERE state_key LIKE 'timer:%' "
+            f"WHERE {self._timer_key_prefix_sql()} "
             f"AND {self._timer_json_field('status')}='firing' AND updated_at<? "
             'ORDER BY updated_at LIMIT ?',
             (_now_ms() - int(older_than_ms), limit),
@@ -2159,7 +2227,7 @@ class SessionStore:
             return 0
         from .retention import batch_limit, delete_batch
         where = (
-            f"state_key LIKE 'timer:%' "
+            f"{self._timer_key_prefix_sql()} "
             f"AND {self._timer_json_field('status')} IN ({','.join('?' for _ in statuses)})"
         )
         params = list(statuses)

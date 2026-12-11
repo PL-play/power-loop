@@ -244,6 +244,7 @@ class _SessionExecution:
         # The ordinary LLM boundary extends this same run-local list. None means
         # claim/factory or a non-LLM path has not established that consumption fact.
         self.consumed: list[InputRef] | None = None
+        self.max_absorbed_follow_up_seq: int = 0
         self.wake_pending = False
         self.urgent_event = asyncio.Event()
         self.cancel_hint = False
@@ -1668,15 +1669,27 @@ class RuntimeWorker:
                     and batch.parent_session_id is not None
                     and env.tool_registry is not None
                 ):
-                    from power_loop.runtime.execution_roles import role_tools
+                    from power_loop.runtime.execution_roles import (
+                        agent_depth_from_facts,
+                        max_agent_depth_from_config,
+                        role_tools,
+                    )
 
                     leaf_role = (
                         "workflow_node" if "workflow_node" in descriptor.config
-                        else ("subagent" if "child_spec" in descriptor.config else None)
+                        else "subagent"
                     )
                     if leaf_role is not None:
+                        eff_depth = agent_depth_from_facts(batch.parent_session_id, descriptor.config)
+                        eff_max_depth = max_agent_depth_from_config(descriptor.config)
                         env.tool_registry = env.tool_registry.subset(
-                            role_tools(env.tool_registry.names(), leaf_role, registry=env.tool_registry)
+                            role_tools(
+                                env.tool_registry.names(),
+                                leaf_role,
+                                registry=env.tool_registry,
+                                agent_depth=eff_depth,
+                                max_agent_depth=eff_max_depth,
+                            )
                         )
                         tools_filtered = True
                 effective_tools = (
@@ -1799,6 +1812,8 @@ class RuntimeWorker:
                         next_seq=getattr(result, "next_seq", None),
                         rounds=getattr(result, "rounds", None),
                         projection=getattr(result, "pending_projection", None) if status == "completed" else None,
+                        turn_passed=bool(getattr(result, "passed", False)),
+                        max_absorbed_follow_up_seq=ctx.max_absorbed_follow_up_seq,
                         _on_committed=_mark_finalized,
                     )
                 finally:
@@ -1994,7 +2009,11 @@ class RuntimeWorker:
             value = option_values.get(field_name)
             if value is not None:
                 overrides[field_name] = value
-        overrides["delegation_policy"] = "single_level"
+        overrides["delegation_policy"] = (
+            config.delegation_policy
+            if config.delegation_policy in ("single_level", "bounded_depth")
+            else "single_level"
+        )
         overrides["session_lease_ttl_s"] = self.runtime.session_lease_ttl_s
         return replace(config, **overrides)
 
@@ -2036,6 +2055,8 @@ class RuntimeWorker:
             holding = self.runtime.store._reads_for(target.session_id)
             if holding is not None and holding.wake_inbox_seq is not None:
                 last_wake_seq[0] = holding.wake_inbox_seq
+            if seq is not None and int(seq) > ctx.max_absorbed_follow_up_seq:
+                ctx.max_absorbed_follow_up_seq = int(seq)
             consumed.extend(refs)
             from .follow_up import render_batch_content
             return [{

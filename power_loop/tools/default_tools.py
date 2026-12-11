@@ -2108,7 +2108,7 @@ _h_todo = FunctionRuntimeTool(
 
 _h_background_run = BackgroundTool(_h_background_run)
 _h_schedule_wakeup = FunctionRuntimeTool(
-    _h_schedule_wakeup, ToolRuntimeContract("sdk.timer", allowed_roles=("main",)),
+    _h_schedule_wakeup, ToolRuntimeContract("sdk.timer", allowed_roles=("main", "subagent")),
 )
 
 

@@ -13,7 +13,7 @@ from .schema import (
     provisioning_ddl,
     validate_table_prefix,
 )
-from .session_native_ddl import INDEXES
+from .session_native_ddl import INDEXES, index_ddl_statement
 
 TASK_SCHEMA_VERSION = 18
 TASK_PROTOCOL_VERSION = 43
@@ -39,9 +39,10 @@ async def verify_task_schema(db: Database, prefix: str) -> None:
         await _verify_indexes(tx, db, prefix)
 
 
-async def _verify_indexes(tx, db, prefix):
+async def _read_indexes(tx, db, prefix):
     expected = {prefix + name: (table, columns) for name, (table, columns) in INDEXES.items()}
     actual = {}
+    pg_defs = {}
     if db.dialect.name == "sqlite":
         for name, (table, _columns) in expected.items():
             if not await tx.fetchone(
@@ -61,9 +62,10 @@ async def _verify_indexes(tx, db, prefix):
             name = row["indexname"]
             if row["tablename"] != prefix + expected[name][0]:
                 continue
+            pg_defs[name] = row["indexdef"]
             matched = re.search(r"\(([^()]*)\)", row["indexdef"])
             actual[name] = (
-                tuple(value.strip().strip('"') for value in matched[1].split(","))
+                tuple(value.strip().split()[0].strip('"') for value in matched[1].split(","))
                 if matched else ()
             )
     else:
@@ -80,9 +82,37 @@ async def _verify_indexes(tx, db, prefix):
             if row["table_name"] != prefix + expected[name][0]:
                 continue
             actual[name] = (*actual.get(name, ()), row["column_name"])
+    return expected, actual, pg_defs
+
+
+def _index_compatible(db_name: str, prefix: str, name: str, columns: tuple[str, ...], actual, pg_defs) -> bool:
+    if actual.get(name) != columns:
+        return False
+    if db_name == "postgres" and name == prefix + "idx_runtime_state_key":
+        return "text_pattern_ops" in (pg_defs.get(name) or "")
+    return True
+
+
+async def _verify_indexes(tx, db, prefix):
+    expected, actual, pg_defs = await _read_indexes(tx, db, prefix)
     for name, (_table, columns) in expected.items():
-        if actual.get(name) != columns:
+        if not _index_compatible(db.dialect.name, prefix, name, columns, actual, pg_defs):
             raise StoreSchemaError(f"session index missing or incompatible: {name}")
+
+
+async def _ensure_missing_indexes(tx, db, prefix):
+    expected, actual, pg_defs = await _read_indexes(tx, db, prefix)
+    for base_name, (table, columns) in INDEXES.items():
+        full_name = prefix + base_name
+        if _index_compatible(db.dialect.name, prefix, full_name, columns, actual, pg_defs):
+            continue
+        if full_name in actual:
+            # Index exists with an incompatible opclass/column list (e.g. PG without text_pattern_ops).
+            if db.dialect.name == "postgres":
+                await tx.execute(f"DROP INDEX IF EXISTS {full_name}")
+            else:
+                continue
+        await tx.execute(index_ddl_statement(db.dialect.name, prefix, base_name, table, columns))
 
 
 async def ensure_task_schema(db: Database, prefix: str, *, create: bool) -> int:
@@ -98,6 +128,8 @@ async def ensure_task_schema(db: Database, prefix: str, *, create: bool) -> int:
                     raise StoreSchemaError(
                         f"existing store is incompatible; create a fresh schema v{TASK_SCHEMA_VERSION} store"
                     )
+                if create:
+                    await _ensure_missing_indexes(tx, db, prefix)
             else:
                 if not create:
                     raise StoreSchemaError("session schema not initialized", ddl=provisioning_ddl(db, prefix))

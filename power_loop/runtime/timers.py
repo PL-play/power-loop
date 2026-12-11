@@ -157,8 +157,9 @@ class TimerRunner:
                     from_status='firing', to_status='cancelled')
                 self._emit(timer, 'cancelled')
                 return
-            if (session.parent_session_id is not None or session.created_by_session_id is not None
-                    or session.session_kind != 'agent' or session.lifecycle != 'open'):
+            desc_cfg = getattr(session.descriptor, 'config', None) or {}
+            if (session.session_kind != 'agent' or session.lifecycle != 'open'
+                    or 'workflow_node' in desc_cfg):
                 await self.store.transition_timer(timer.session_id, timer.timer_id,
                     from_status='firing', to_status='cancelled')
                 self._emit(timer, 'forbidden')
