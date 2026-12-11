@@ -215,6 +215,13 @@ from power_loop.core.hooks import AgentHooks
 from power_loop.core.pass_turn import PASS_TURN_TOOL, pass_progress, request_pass
 from power_loop.core.pipeline import AgentPipeline
 from power_loop.core.runner import AgentRunner
+from power_loop.runtime.agent_messaging import (
+    AdjacentParentChildPolicy,
+    AgentMessagePolicy,
+    AskParentHookContext,
+    MessageAuthorization,
+    send_agent_message,
+)
 from power_loop.runtime.blackboard import (
     Blackboard,
     BlackboardEntry,
@@ -322,6 +329,11 @@ from power_loop.tools import (
     ToolRegistry,
     build_registry,
     create_default_tool_registry,
+)
+from power_loop.tools.ask_agent import (
+    ASK_AGENT_DEFINITION,
+    build_ask_agent_tool,
+    register_ask_agent,
 )
 from power_loop.tools.blackboard import register_blackboard_tools
 from power_loop.tools.default_manifest import (
@@ -580,6 +592,14 @@ __all__ = [
 	"format_tool_catalog",
 	"register_spawn_agent",
 	"SPAWN_AGENT_DEFINITION",
+	"ASK_AGENT_DEFINITION",
+	"build_ask_agent_tool",
+	"register_ask_agent",
+	"AgentMessagePolicy",
+	"AdjacentParentChildPolicy",
+	"AskParentHookContext",
+	"MessageAuthorization",
+	"send_agent_message",
 	"LOAD_SKILL_DEFINITION",
 	"SkillLoader",
 	"get_default_loader",

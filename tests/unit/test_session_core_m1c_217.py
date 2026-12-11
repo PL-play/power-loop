@@ -3202,8 +3202,9 @@ async def test_m1c_r4_public_runtime_client_workflow_blocks_subagent_and_leaf(re
 
 
 async def test_m1c_r4_main_spawn_agent_send_input_zero_role_query(registry_store, monkeypatch):
-    """R4-Item3: Real Worker main agent spawn_agent(action='send') delivers to direct child with 0 role-lookup SQL."""
-    from power_loop.runtime import child_tasks
+    """R4-Item3 (Design 265): Real Worker main agent ask_agent(target=child) delivers to direct child with 0 role-lookup SQL."""
+    from power_loop.runtime import agent_messaging
+    from power_loop.tools.ask_agent import register_ask_agent
     from power_loop.tools.spawn_agent import register_spawn_agent
 
     store, _ = registry_store
@@ -3212,15 +3213,17 @@ async def test_m1c_r4_main_spawn_agent_send_input_zero_role_query(registry_store
     store._db = profiled
 
     send_input_slices: list[list[dict[str, Any]]] = []
-    orig_send_input = child_tasks.send_input
+    orig_send_msg = agent_messaging.send_agent_message
 
-    async def metered_send_input(loop, sid, message, *, urgent=False, **kwargs):
+    async def metered_send_msg(loop, **kwargs):
         start_idx = len(profiled.records)
-        res = await orig_send_input(loop, sid, message, urgent=urgent, **kwargs)
+        res = await orig_send_msg(loop, **kwargs)
         send_input_slices.append(list(profiled.records[start_idx:]))
         return res
 
-    monkeypatch.setattr(child_tasks, "send_input", metered_send_input)
+    monkeypatch.setattr(agent_messaging, "send_agent_message", metered_send_msg)
+    from power_loop.tools import ask_agent as ask_agent_mod
+    monkeypatch.setattr(ask_agent_mod, "send_agent_message", metered_send_msg)
 
     child_seen_messages: list[str] = []
     created_child_sid: list[str] = []
@@ -3255,10 +3258,10 @@ async def test_m1c_r4_main_spawn_agent_send_input_zero_role_query(registry_store
                             "id": "tc-send-1",
                             "type": "function",
                             "function": {
-                                "name": "spawn_agent",
+                                "name": "ask_agent",
                                 "arguments": json.dumps({
-                                    "action": "send",
-                                    "sub_session": payload["session_id"],
+                                    "target": payload["session_id"],
+                                    "kind": "instruction",
                                     "message": "follow up instruction",
                                 }),
                             },
@@ -3266,7 +3269,7 @@ async def test_m1c_r4_main_spawn_agent_send_input_zero_role_query(registry_store
                     )
                 child_release.set()
                 return LLMResponse(raw_text="main done")
-            # Direct child session pauses during turn 1 so send_input SQL has 0 concurrent noise!
+            # Direct child session pauses during turn 1 so ask_agent SQL has 0 concurrent noise!
             if not child_entered.is_set():
                 child_entered.set()
                 await asyncio.wait_for(child_release.wait(), 5)
@@ -3284,6 +3287,7 @@ async def test_m1c_r4_main_spawn_agent_send_input_zero_role_query(registry_store
     async def _build(_d, _c):
         reg = ToolRegistry()
         register_spawn_agent(reg)
+        register_ask_agent(reg)
         return ExecutionEnvironment(model, reg, AgentLoopConfig(context_budget_tokens=10**9))
 
     factory.register("test.agent@215", _build)
@@ -3307,14 +3311,14 @@ async def test_m1c_r4_main_spawn_agent_send_input_zero_role_query(registry_store
         )
         assert any("follow up instruction" in str(r["content_json"]) for r in q_rows), q_rows
 
-        # Verify ZERO role-lookup SQL in send_input (SELECT parent_session_id,session_kind,descriptor_json)
+        # Verify ZERO role-lookup SQL in ask_agent (caller comes from worker context!)
         si_recs = send_input_slices[0]
         role_queries = [
             r["sql"] for r in si_recs
             if "session_kind" in r["sql"] and "descriptor_json" in r["sql"]
         ]
-        assert role_queries == [], f"unexpected role-lookup SQL in send_input: {role_queries}"
-        # Total send_input SQL stays at exact R2 count (3 SQLite/PG, <= 5 MySQL) with 0 role reads!
+        assert role_queries == [], f"unexpected role-lookup SQL in ask_agent: {role_queries}"
+        # Total ask_agent(parent -> child) SQL stays at exact R2 count (3 SQLite/PG, <= 5 MySQL)!
         max_si_sql = 5 if original.dialect.name == "mysql" else 3
         assert len(si_recs) <= max_si_sql, [r["sql"] for r in si_recs]
     finally:

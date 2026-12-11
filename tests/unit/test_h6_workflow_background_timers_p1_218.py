@@ -383,8 +383,11 @@ async def test_h6_p1_16_spawn_agent_send_rejects_self_background_and_workflow_dr
         bg_calls += 1
         return "bg-ok"
 
+    from power_loop.tools.ask_agent import register_ask_agent
+
     registry = create_default_tool_registry(include=["background_run"], workspace_dir=str(tmp_path))
     register_spawn_agent(registry)
+    register_ask_agent(registry)
     registry.register(
         ToolDefinition(
             name="slow_tool", description="slow", input_schema={"type": "object"},
@@ -448,19 +451,22 @@ async def test_h6_p1_16_spawn_agent_send_rejects_self_background_and_workflow_dr
         wf_driver_sid = wf_handle.target.session_id
         await runner.drain()
 
-        # 2) Attempt spawn_agent(action='send') to self, background, workflow_driver, and valid agent child.
+        # 2) Attempt retired spawn_agent(action='send') + ask_agent to self, background, workflow_driver, and valid agent child.
         model.plan.extend([
-            _tool_resp("send-self", "spawn_agent", json.dumps({
-                "action": "send", "sub_session": runner.target.session_id, "message": "self-inject",
+            _tool_resp("send-retired", "spawn_agent", json.dumps({
+                "action": "send", "sub_session": child_sid, "message": "old-send",
             })),
-            _tool_resp("send-bg", "spawn_agent", json.dumps({
-                "action": "send", "sub_session": bg_sid, "message": "rerun-bg",
+            _tool_resp("send-self", "ask_agent", json.dumps({
+                "target": runner.target.session_id, "kind": "instruction", "message": "self-inject",
             })),
-            _tool_resp("send-wf", "spawn_agent", json.dumps({
-                "action": "send", "sub_session": wf_driver_sid, "message": "inject-wf",
+            _tool_resp("send-bg", "ask_agent", json.dumps({
+                "target": bg_sid, "kind": "instruction", "message": "rerun-bg",
             })),
-            _tool_resp("send-child", "spawn_agent", json.dumps({
-                "action": "send", "sub_session": child_sid, "message": "follow-up",
+            _tool_resp("send-wf", "ask_agent", json.dumps({
+                "target": wf_driver_sid, "kind": "instruction", "message": "inject-wf",
+            })),
+            _tool_resp("send-child", "ask_agent", json.dumps({
+                "target": child_sid, "kind": "instruction", "message": "follow-up",
             })),
             LLMResponse(raw_text="checked"),
         ])
@@ -468,6 +474,7 @@ async def test_h6_p1_16_spawn_agent_send_rejects_self_background_and_workflow_dr
         msgs = await store.load_all_messages(runner.target.session_id)
         by_call = {r.tool_call_id: r.content for r in msgs if r.role == "tool"}
 
+        assert by_call["send-retired"].startswith("Error:") and "ask_agent" in by_call["send-retired"]
         assert by_call["send-self"].startswith("Error:") and "forbidden" in by_call["send-self"]
         assert by_call["send-bg"].startswith("Error:") and "forbidden" in by_call["send-bg"]
         assert by_call["send-wf"].startswith("Error:") and "forbidden" in by_call["send-wf"]

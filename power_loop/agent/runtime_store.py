@@ -859,6 +859,10 @@ class RuntimeInputStore:
                             sp for sp in remaining
                             if sp.descriptor.kind == "agent"
                             and not (
+                                parent_row["session_kind"] == "workflow_driver"
+                                and sp.result_kind == "workflow_node_result"
+                            )
+                            and not (
                                 isinstance(sp.descriptor.config, Mapping)
                                 and "workflow_node" in sp.descriptor.config
                             )
@@ -1125,6 +1129,21 @@ class RuntimeInputStore:
                 int(raw_depth)
             except (TypeError, ValueError) as exc:
                 raise RuntimeRequestError("invalid_options", "invalid_agent_depth") from exc
+        if "max_active_children" in child_cfg and child_cfg["max_active_children"] is not None:
+            from power_loop.runtime.child_tasks import normalize_max_active_children
+
+            try:
+                req_children = normalize_max_active_children(child_cfg["max_active_children"])
+            except ValueError as exc:
+                raise RuntimeRequestError("invalid_options", str(exc)) from exc
+            raw_parent_children = parent_cfg.get("max_active_children")
+            if raw_parent_children is not None:
+                try:
+                    parent_children = normalize_max_active_children(raw_parent_children)
+                except ValueError as exc:
+                    raise RuntimeRequestError("invalid_options", str(exc)) from exc
+                if req_children is not None and parent_children is not None and req_children > parent_children:
+                    raise RuntimeRequestError("forbidden", "child cannot widen max_active_children")
         eff_child_depth = agent_depth_from_facts(parent_session["session_id"], child_cfg)
         if eff_child_depth < expected_child_agent_depth:
             raise RuntimeRequestError("forbidden", "child cannot lower agent_depth")

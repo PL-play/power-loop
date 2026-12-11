@@ -212,6 +212,7 @@ class SessionStore:
         # change after insert and seqs are never reused, so a ref can be served
         # without rereading the row; deletes in this process drop the session.
         self._appended_refs: OrderedDict[tuple[str, int], tuple] = OrderedDict()
+        self._appended_created_at: OrderedDict[tuple[str, int], int] = OrderedDict()
         self._session_holdings: OrderedDict[str, send_reads.SessionHolding] = OrderedDict()
 
     def _holding(self, session_id):
@@ -246,9 +247,14 @@ class SessionStore:
         self._holding(session_id).deferred_round = int(round_index)
 
     def _remember_appended(self, session_id, seq, row_id, role, tool_call_id, send_index,
-                           round_index, tool_calls_json):
+                           round_index, tool_calls_json, *, created_at: int | None = None):
         key = (session_id, seq)
         self._appended_refs[key] = (row_id, role, tool_call_id, send_index, round_index)
+        if created_at is not None:
+            self._appended_created_at[key] = int(created_at)
+            self._appended_created_at.move_to_end(key)
+            while len(self._appended_created_at) > 4096:
+                self._appended_created_at.popitem(last=False)
         reads = send_reads.current(self, session_id)
         if reads is not None and role == "assistant":
             reads.assistant_send_index = send_index
@@ -268,6 +274,8 @@ class SessionStore:
         self._holding(session_id).appended_call = None
         for key in [k for k in self._appended_refs if k[0] == session_id]:
             del self._appended_refs[key]
+        for key in [k for k in self._appended_created_at if k[0] == session_id]:
+            del self._appended_created_at[key]
 
     def appended_tool_calls(self, session_id: str, seq: int) -> str | None:
         """Stored tool_calls JSON of the latest assistant row this process appended."""
@@ -739,17 +747,40 @@ class SessionStore:
     async def message_ref(self, session_id: str, seq: int | str):
         from power_loop.runtime.message_ref import MessageRef
 
-        known = self._appended_refs.get((session_id, integer_id(seq, "seq")))
+        seq_int = integer_id(seq, "seq")
+        known = self._appended_refs.get((session_id, seq_int))
         if known is not None:
-            return MessageRef(self.store_id, session_id, known[0], integer_id(seq, "seq"), *known[1:])
+            return MessageRef(self.store_id, session_id, known[0], seq_int, *known[1:])
         row = await self._db.fetchone(f"SELECT * FROM {self.t.messages} WHERE session_id=? AND seq=?",
-                                     (session_id, integer_id(seq, "seq")))
+                                     (session_id, seq_int))
         if row is None:
             raise ValueError("message_not_found")
+        if row["created_at"] is not None:
+            key = (session_id, int(row["seq"]))
+            self._appended_created_at[key] = int(row["created_at"])
+            self._appended_created_at.move_to_end(key)
+            while len(self._appended_created_at) > 4096:
+                self._appended_created_at.popitem(last=False)
         return MessageRef(self.store_id, session_id,
                           int(row["id"]) if "id" in row.keys() else None,
                           int(row["seq"]), row["role"], row["tool_call_id"],
                           row["send_index"], row["round_index"])
+
+    async def message_created_at_ms(self, session_id: str, seq: int | str) -> int | None:
+        """Return immutable persisted ``created_at`` (epoch ms) for ``(session_id, seq)`` (0 SQL when cached)."""
+        seq_int = integer_id(seq, "seq")
+        cached = self._appended_created_at.get((session_id, seq_int))
+        if cached is not None:
+            return cached
+        row = await self._db.fetchone(
+            f"SELECT created_at FROM {self.t.messages} WHERE session_id=? AND seq=?",
+            (session_id, seq_int),
+        )
+        if row is None or row["created_at"] is None:
+            return None
+        val = int(row["created_at"])
+        self._appended_created_at[(session_id, seq_int)] = val
+        return val
 
     async def message_by_id(self, session_id: str, message_id: int | str) -> MessageRow | None:
         row = await self._db.fetchone(f"SELECT * FROM {self.t.messages} WHERE session_id=? AND id=?",
@@ -895,7 +926,7 @@ class SessionStore:
             if row_id is not None:
                 self._remember_appended(
                     session_id, seq, int(row_id), role, stored_call_id,
-                    stored_send, round_index, calls_json,
+                    stored_send, round_index, calls_json, created_at=now,
                 )
             elif calls_json is not None:
                 holding.appended_call = (seq, calls_json)
@@ -1151,7 +1182,7 @@ class SessionStore:
             holding.pending_known, holding.pending_tool_seq = True, pending_seq
         if row_id is not None:
             self._remember_appended(session_id, seq, int(row_id), role, stored_call_id, stored_send,
-                                    round_index, calls_json)
+                                    round_index, calls_json, created_at=now)
         return seq
 
     async def list_hook_events(

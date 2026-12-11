@@ -1,7 +1,8 @@
-"""Asynchronous create/nudge meta-tool with durable child completion results.
+"""Asynchronous downward child-agent lifecycle tool (Design 265 M2).
 
-Host code may synchronously await run_agent_spec. Model-visible calls always return
-acceptance receipts and deliver results to the parent's durable task_done inbox.
+``spawn_agent`` exclusively manages direct child lifecycle:
+``create | list | status | messages | cancel | close``.
+For bidirectional Parent <-> Child messaging, use ``ask_agent``.
 """
 
 from __future__ import annotations
@@ -20,62 +21,78 @@ from power_loop.runtime.spec import (
 
 DEFAULT_MAX_ROUNDS = 20
 
-SPAWN_AGENT_DEFINITION = ToolDefinition(pricing=Free("composite"),
+SPAWN_AGENT_DEFINITION = ToolDefinition(
+    pricing=Free("composite"),
     name="spawn_agent",
     description=(
-        "Delegate work in an isolated child session, always asynchronously. create (default) "
-        "starts a child session; send adds a message to the same child (urgent joins its next boundary). "
-        "Returns target_ref/input_ref/session_id/run_id and acceptance, not completion. Results arrive "
-        "as ordinary agent_result inputs in your session inbox with final_text, status and usage. "
-        "You may pass_turn while waiting; inspect the original session for additional context."
+        "Manage direct child agent sessions (lifecycle control only, always asynchronous): "
+        "create starts an isolated child session; list shows direct children; status inspects one child; "
+        "messages reads a child's recent messages; cancel aborts a child and its subtree while keeping "
+        "the child open for redirection; close terminates and permanently closes a child and its subtree. "
+        "To send replies, follow-up instructions, or questions between parent and child, use ask_agent."
     ),
     input_schema={
         "type": "object",
         "properties": {
-            "action": {"type": "string", "enum": ["create", "send"], "default": "create",
-                       "description": "create needs task; send needs sub_session and message and retains the original execution contract."},
-            "sub_session": {"type": "string", "description": "send only: direct child's session_id from a previous receipt; deleted children cannot continue."},
-            "message": {"type": "string", "description": "send only: correction, additional input or follow-up question."},
-            "urgent": {"type": "boolean", "description": "send only: deliver before the child's not-yet-started tool calls."},
+            "action": {
+                "type": "string",
+                "enum": ["create", "list", "status", "messages", "cancel", "close"],
+                "default": "create",
+                "description": (
+                    "Lifecycle action: create (needs task), list, status (needs sub_session), "
+                    "messages (needs sub_session), cancel (needs sub_session), close (needs sub_session)."
+                ),
+            },
+            "sub_session": {
+                "type": "string",
+                "description": "Target direct child session_id (required for status / messages / cancel / close).",
+            },
             "task": {
                 "type": "string",
-                "description": "create requires task: clear instructions, input locations and expected result.",
+                "description": "create only: clear task instructions, input locations, and expected result.",
             },
             "name": {
                 "type": "string",
-                "description": "Optional short label for the sub-agent (cosmetic only).",
+                "description": "create only: optional short label for the child agent.",
             },
             "system_prompt": {
                 "type": "string",
-                "description": (
-                    "Optional system prompt override. Defaults to a generic "
-                    "task-completion prompt."
-                ),
+                "description": "create only: optional system prompt override.",
             },
             "tools": {
                 "type": "array",
                 "items": {"type": "string"},
-                "description": (
-                    "Optional whitelist of tool names from the parent registry. "
-                    "Omit to grant the sub-agent the full parent toolset."
-                ),
+                "description": "create only: optional whitelist of tool names from the parent registry.",
             },
             "max_rounds": {
                 "type": "integer",
-                "description": f"Maximum rounds (default {DEFAULT_MAX_ROUNDS}, min 1).",
+                "description": f"create only: maximum rounds (default {DEFAULT_MAX_ROUNDS}, min 1).",
             },
             "output_schema": {
                 "type": "object",
-                "description": (
-                    "要子 agent 交回一个 JSON 对象时给出它的 JSON Schema（根须是 object）；"
-                    "结果会被解析后返回"
-                ),
+                "description": "create only: optional JSON Schema (root type=object) for structured JSON output.",
+            },
+            "include_closed": {
+                "type": "boolean",
+                "description": "list only: include closed child sessions (default false).",
+            },
+            "after_seq": {
+                "type": "integer",
+                "description": "messages only: return active messages with seq > after_seq.",
+            },
+            "limit": {
+                "type": "integer",
+                "description": "list/messages only: maximum items to return (messages default 10, max 30).",
+            },
+            "reason": {
+                "type": "string",
+                "description": "cancel/close only: optional reason for interrupting or closing the child.",
             },
             "note": {
                 "type": "string",
                 "description": (
-                    "Concise memo describing the delegated task or follow-up (retained in receipts "
-                    "and projected history after context distillation)."
+                    "Concise memo describing the delegated task or lifecycle action "
+                    "(retained in receipts and projected history after context distillation)."
                 ),
             },
         },
@@ -100,6 +117,7 @@ async def _handle_spawn_agent(
     *,
     _require_note: bool = False,
     _default_system_prompt_prefix: str | None = None,
+    _max_active_children: int | None = None,
     **kwargs: Any,
 ) -> str:
     loop = get_current_loop()
@@ -112,38 +130,132 @@ async def _handle_spawn_agent(
     if raw_note is not None and not isinstance(raw_note, str):
         return "Error: 'note' must be a non-empty string."
     note = raw_note.strip() if isinstance(raw_note, str) else ""
-    if _require_note and not note:
-        return "Error: spawn_agent requires a non-empty 'note' (concise memo retained after context projection)."
-    action = kwargs.get("action", "create")
+    raw_action = kwargs.get("action")
+    if raw_action is None:
+        action = "create"
+    elif isinstance(raw_action, str):
+        action = raw_action.strip()
+    else:
+        return "Error: action must be a string (create, list, status, messages, cancel, close)."
+
     if action == "send":
-        from power_loop.runtime.child_tasks import send_input
-        sid, message = str(kwargs.get("sub_session") or "").strip(), kwargs.get("message")
-        if not sid or not isinstance(message, str) or not message.strip():
-            return "Error: send requires sub_session and message."
-        if any(k in kwargs for k in ("task", "name", "system_prompt", "tools", "max_rounds", "output_schema")):
-            return "Error: send retains the original contract; provide only sub_session, message, urgent and note."
+        return (
+            "Error: spawn_agent(action='send') has been retired; "
+            "use ask_agent(target='<sub_session>', ...) to send messages or instructions to a child agent."
+        )
+    if action not in {"create", "list", "status", "messages", "cancel", "close"}:
+        return "Error: action must be one of create, list, status, messages, cancel, close."
+
+    if _require_note and action in {"create", "cancel", "close"} and not note:
+        return (
+            f"Error: spawn_agent(action='{action}') requires a non-empty 'note' "
+            "(concise memo retained after context projection)."
+        )
+
+    from power_loop.runtime import child_tasks
+
+    if action == "list":
+        raw_inc = kwargs.get("include_closed")
+        if raw_inc is not None and not isinstance(raw_inc, bool):
+            return "Error: include_closed must be a boolean."
+        try:
+            out = await child_tasks.list_children(
+                loop,
+                include_closed=raw_inc is True,
+                limit=kwargs.get("limit"),
+            )
+            return json.dumps(out, ensure_ascii=False)
+        except ValueError as exc:
+            return "Error: " + str(exc)
+
+    if action == "status":
+        raw_sid = kwargs.get("sub_session")
+        sid = raw_sid.strip() if isinstance(raw_sid, str) else ""
+        if not sid:
+            return "Error: status requires sub_session."
+        try:
+            return json.dumps(await child_tasks.child_status(loop, sid), ensure_ascii=False)
+        except ValueError as exc:
+            return "Error: " + str(exc)
+
+    if action == "messages":
+        raw_sid = kwargs.get("sub_session")
+        sid = raw_sid.strip() if isinstance(raw_sid, str) else ""
+        if not sid:
+            return "Error: messages requires sub_session."
         try:
             return json.dumps(
-                await send_input(loop, sid, message, urgent=kwargs.get("urgent") is True, note=note or None),
+                await child_tasks.child_messages(
+                    loop,
+                    sid,
+                    after_seq=kwargs.get("after_seq"),
+                    limit=kwargs.get("limit"),
+                ),
                 ensure_ascii=False,
             )
         except ValueError as exc:
             return "Error: " + str(exc)
-    if action != "create":
-        return "Error: action must be create or send."
-    task = str(kwargs.get("task") or "").strip()
+
+    if action == "cancel":
+        raw_sid = kwargs.get("sub_session")
+        sid = raw_sid.strip() if isinstance(raw_sid, str) else ""
+        if not sid:
+            return "Error: cancel requires sub_session."
+        raw_reason = kwargs.get("reason")
+        if raw_reason is not None and not isinstance(raw_reason, str):
+            return "Error: reason must be a string."
+        reason = raw_reason.strip() if isinstance(raw_reason, str) and raw_reason.strip() else None
+        try:
+            return json.dumps(
+                await child_tasks.cancel_child(loop, sid, reason=reason, note=note or None),
+                ensure_ascii=False,
+            )
+        except ValueError as exc:
+            return "Error: " + str(exc)
+
+    if action == "close":
+        raw_sid = kwargs.get("sub_session")
+        sid = raw_sid.strip() if isinstance(raw_sid, str) else ""
+        if not sid:
+            return "Error: close requires sub_session."
+        raw_reason = kwargs.get("reason")
+        if raw_reason is not None and not isinstance(raw_reason, str):
+            return "Error: reason must be a string."
+        reason = raw_reason.strip() if isinstance(raw_reason, str) and raw_reason.strip() else None
+        try:
+            return json.dumps(
+                await child_tasks.close_child(loop, sid, reason=reason, note=note or None),
+                ensure_ascii=False,
+            )
+        except ValueError as exc:
+            return "Error: " + str(exc)
+
+    raw_task = kwargs.get("task")
+    task = raw_task.strip() if isinstance(raw_task, str) else ""
     if not task:
         return "Error: spawn_agent requires 'task'."
+
+    try:
+        eff_max_rounds = child_tasks.parse_strict_int(
+            kwargs.get("max_rounds"), name="max_rounds", default=DEFAULT_MAX_ROUNDS, minimum=1,
+        )
+    except ValueError as exc:
+        return f"Error: spawn_agent 参数有误，子 agent 没有启动：{exc}"
 
     output_schema = None
     raw_schema = kwargs.get("output_schema")
     if raw_schema not in (None, "", {}):
         try:
-            # agent 自己写的 schema 很少符合 strict 规范（每层禁多余字段、所有键必填），
-            # 默认不开 strict，免得原生 json_schema 的服务端直接 400。
             output_schema = normalize_output_schema(raw_schema, default_strict=False)
         except AgentSpecError as exc:
             return f"Error: output_schema 无效，子 agent 没有启动：{exc}"
+
+    raw_name = kwargs.get("name")
+    if raw_name is not None and not isinstance(raw_name, str):
+        return "Error: spawn_agent 参数有误，子 agent 没有启动：name must be a string"
+    raw_sp = kwargs.get("system_prompt")
+    if raw_sp is not None and not isinstance(raw_sp, str):
+        return "Error: spawn_agent 参数有误，子 agent 没有启动：system_prompt must be a string"
 
     try:
         prefix = (
@@ -152,20 +264,21 @@ async def _handle_spawn_agent(
             else None
         )
         spec = AgentSpec(
-            name=str(kwargs.get("name") or "delegate"),
-            system_prompt=str(kwargs.get("system_prompt") or _DEFAULT_SUB_SYSTEM_PROMPT),
+            name=(raw_name.strip() if isinstance(raw_name, str) and raw_name.strip() else "delegate"),
+            system_prompt=(raw_sp if isinstance(raw_sp, str) and raw_sp.strip() else _DEFAULT_SUB_SYSTEM_PROMPT),
             system_prompt_prefix=prefix,
             tools=kwargs.get("tools"),
-            max_rounds=int(kwargs.get("max_rounds") or DEFAULT_MAX_ROUNDS),
+            max_rounds=eff_max_rounds,
             output_schema=output_schema,
             lifecycle="linked",
             note=note or None,
         )
-    except AgentSpecError as exc:
+    except (AgentSpecError, ValueError, TypeError) as exc:
         return f"Error: spawn_agent 参数有误，子 agent 没有启动：{exc}"
-    from power_loop.runtime.delegation import start
     try:
-        result = await start(loop, spec, task)
+        result = await child_tasks.create(
+            loop, spec, task, max_active_children=_max_active_children,
+        )
         return json.dumps(result, ensure_ascii=False)
     except ValueError as exc:
         return "Error: " + str(exc)
@@ -180,36 +293,26 @@ def register_spawn_agent(
     overwrite: bool = False,
     require_note: bool = False,
     default_system_prompt_prefix: str | None = None,
+    max_active_children: int | None = None,
 ) -> None:
-    """Register the spawn_agent tool on ``registry``.
-
-    Usage::
-
-        from power_loop import create_default_tool_registry, register_spawn_agent
-        registry = create_default_tool_registry(workspace_dir="/path/to/project")
-        register_spawn_agent(registry)
-    """
-    from dataclasses import replace
-
+    """Register the 6-action ``spawn_agent`` lifecycle tool on ``registry``."""
+    from power_loop.runtime.child_tasks import normalize_max_active_children
     from power_loop.runtime.delegation import result_view
     from power_loop.runtime.tool_contracts import FunctionRuntimeTool, ToolDispatchPolicy, ToolRuntimeContract
 
     if default_system_prompt_prefix is not None and not isinstance(default_system_prompt_prefix, str):
         raise TypeError("default_system_prompt_prefix must be a str or None")
     clean_prefix = default_system_prompt_prefix.strip() if default_system_prompt_prefix else None
+    clean_max_children = normalize_max_active_children(max_active_children)
 
     definition = SPAWN_AGENT_DEFINITION
     handler = _handle_spawn_agent
-    if require_note:
-        schema = dict(definition.input_schema)
-        schema["required"] = ["note"]
-        definition = replace(definition, input_schema=schema, required_params=("note",))
-
-    if require_note or clean_prefix:
+    if require_note or clean_prefix or clean_max_children is not None:
         async def _configured_handler(**kwargs: Any) -> str:
             return await _handle_spawn_agent(
                 _require_note=require_note,
                 _default_system_prompt_prefix=clean_prefix,
+                _max_active_children=clean_max_children,
                 **kwargs,
             )
 
