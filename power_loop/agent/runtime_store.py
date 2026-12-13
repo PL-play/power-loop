@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import secrets
 import time
 from collections.abc import Mapping
@@ -70,6 +71,7 @@ _ROUTE_RUNTIME_FLAGS = frozenset({
     "awaiting_reply_send_index",
     "awaiting_reply_after_seq",
 })
+_TIMER_INPUT_ID_RE = re.compile(r"^timer-\d+-\d+-\d+$")
 
 
 def _canonical_base_route(raw_route_json: str | None) -> str | None:
@@ -3737,8 +3739,32 @@ class RuntimeInputStore:
                     chosen_wait_id = routed_waiting[-1] if routed_waiting else deferred_waiting_ids[-1]
                     deliver_source_ref = InputRef(batch.target.store_id, sid, chosen_wait_id)
 
-        # B4: Auto-cancel any lingering armed/firing timers on a child agent session when it delivers
-        # its final terminal agent_result (or terminates abnormally), preventing ghost double-delivery.
+        # Post-delivery self-timer silent check: if an open child session was woken solely by
+        # its own timer(s) after previous task delivery (no deferred parent waiting_continuation)
+        # and chose to pass_turn silently with no output, settle quietly without sending an empty
+        # agent_result wake to the parent.
+        if (
+            not awaiting_continuation
+            and not deferred_waiting_ids
+            and not is_driver
+            and deliver_res_kind == "agent_result"
+            and effective_status == "completed"
+            and not cancel_raced
+            and not closed_raced
+            and turn_passed
+            and not (final_text or "").strip()
+            and structured_output is None
+            and int(batch.send_index) > 1
+            and bool(consumed_refs)
+            and all(_TIMER_INPUT_ID_RE.fullmatch(ref.message_id) is not None for ref in consumed_refs)
+        ):
+            deliver_parent_sid = None
+            deliver_res_kind = None
+
+        # B4: Auto-cancel any lingering in-task armed/firing timers on a child agent session when
+        # it delivers its final terminal agent_result (or terminates abnormally), preventing ghost
+        # double-delivery while preserving explicit after_delivery=True follow-up timers on normal
+        # completed delivery.
         if (
             not awaiting_continuation
             and not is_driver
@@ -3750,7 +3776,14 @@ class RuntimeInputStore:
                 or closed_raced
             )
         ):
-            await self.store.cancel_session_timers_tx(tx, (sid,))
+            keep_after_delivery = bool(
+                effective_status == "completed"
+                and not closed_raced
+                and not cancel_raced
+            )
+            await self.store.cancel_session_timers_tx(
+                tx, (sid,), keep_after_delivery=keep_after_delivery,
+            )
 
         if deliver_parent_sid is not None and deliver_res_kind is not None:
             child_wake = 0 if (effective_cancel_by == "subtree" or subtree_raced) else 1

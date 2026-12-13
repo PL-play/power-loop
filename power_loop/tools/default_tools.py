@@ -1636,6 +1636,7 @@ async def run_schedule_wakeup(
     note: str | None = None,
     every_seconds: int | None = None,
     timer_id: int | None = None,
+    after_delivery: bool = False,
 ) -> str:
     """Execute one action of the merged ``schedule_wakeup`` tool.
 
@@ -1655,7 +1656,13 @@ async def run_schedule_wakeup(
             raise ValueError("schedule_wakeup action=schedule requires delay_seconds")
         if note is None:
             raise ValueError("schedule_wakeup action=schedule requires note")
-        return await _schedule_wakeup(int(delay_seconds), note, every_seconds)
+        if isinstance(after_delivery, bool):
+            ad_flag = after_delivery
+        elif after_delivery is None:
+            ad_flag = False
+        else:
+            raise ValueError("schedule_wakeup after_delivery must be a boolean")
+        return await _schedule_wakeup(int(delay_seconds), note, every_seconds, after_delivery=ad_flag)
     if operation == "list":
         return await _list_wakeups()
     if operation == "cancel":
@@ -1665,7 +1672,13 @@ async def run_schedule_wakeup(
     raise ValueError("schedule_wakeup action must be one of: schedule, list, cancel")
 
 
-async def _schedule_wakeup(delay_seconds: int, note: str, every_seconds: int | None = None) -> str:
+async def _schedule_wakeup(
+    delay_seconds: int,
+    note: str,
+    every_seconds: int | None = None,
+    *,
+    after_delivery: bool = False,
+) -> str:
     from power_loop.core.agent_context import get_current_loop
     from power_loop.runtime.execution_roles import require_timer_creation
     from power_loop.runtime.timer_backend import backend_for, timer_context
@@ -1686,12 +1699,25 @@ async def _schedule_wakeup(delay_seconds: int, note: str, every_seconds: int | N
     if not (note or "").strip():
         raise ValueError("note is required — write what future-you should do")
     backend = backend_for(get_current_loop(), store)
-    timer = await backend.create(await timer_context(), delay_s=delay, due_at_ms=None, note=note.strip(),
-        interval_s=interval)
+    create_kw: dict[str, Any] = {
+        "delay_s": delay,
+        "due_at_ms": None,
+        "note": note.strip(),
+        "interval_s": interval,
+    }
+    if after_delivery:
+        create_kw["after_delivery"] = True
+    timer = await backend.create(await timer_context(), **create_kw)
     if interval:
+        suffix = " (after_delivery=true: does not block current task delivery)" if after_delivery else ""
         return (
             f"Recurring wake-up #{timer.timer_id} scheduled: first in {delay}s, "
-            f"then every {interval}s until you cancel it."
+            f"then every {interval}s until you cancel it{suffix}."
+        )
+    if after_delivery:
+        return (
+            f"Post-delivery wake-up #{timer.timer_id} scheduled in {delay}s "
+            "(after_delivery=true: will not block current task delivery; fires after completion)."
         )
     return f"Wake-up #{timer.timer_id} scheduled in {delay}s. You'll receive your note."
 
@@ -1709,6 +1735,7 @@ async def _list_wakeups() -> str:
     lines = [
         f"#{t.timer_id} in {max(0, int((t.due_at - now) / 1000))}s"
         + (f" (every {t.interval_s}s, fired {t.fire_count}x)" if t.interval_s else "")
+        + (" [after_delivery]" if getattr(t, "after_delivery", False) else "")
         + f" ({t.status}): {t.note}"
         for t in timers
     ]
@@ -2077,6 +2104,7 @@ async def _h_schedule_wakeup(**kw: Any) -> Any:
         kw.get("note"),
         kw.get("every_seconds"),
         kw.get("timer_id"),
+        bool(kw.get("after_delivery", False)) if kw.get("after_delivery") is not None else False,
     )
 
 

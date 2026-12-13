@@ -40,7 +40,8 @@ async def timer_context() -> TimerContext:
 @runtime_checkable
 class TimerBackend(Protocol):
     async def create(self, source: TimerContext, *, delay_s: float | None,
-                     due_at_ms: int | None, note: str, interval_s: int | None) -> TimerRow: ...
+                     due_at_ms: int | None, note: str, interval_s: int | None,
+                     after_delivery: bool = False) -> TimerRow: ...
     async def list(self, source: TimerContext, *, statuses: tuple[str, ...]) -> list[TimerRow]: ...
     async def cancel(self, source: TimerContext, timer_id: int) -> bool: ...
 
@@ -79,7 +80,16 @@ class StoreTimerBackend:
         row = await port.authorize(tx,target,source.actor)
         return row
 
-    async def create(self, source, *, delay_s=None, due_at_ms=None, note, interval_s=None):
+    async def create(
+        self,
+        source,
+        *,
+        delay_s=None,
+        due_at_ms=None,
+        note,
+        interval_s=None,
+        after_delivery: bool = False,
+    ):
         if (delay_s is None) == (due_at_ms is None):
             raise RuntimeRequestError('invalid_options', 'provide exactly one of delay_s / due_at_ms')
         if not note.strip() or (interval_s is not None and interval_s < 1):
@@ -109,6 +119,7 @@ class StoreTimerBackend:
                 due_at=due,
                 note=note.strip(),
                 interval_s=interval_s,
+                after_delivery=bool(after_delivery),
                 operation_id=source.operation_id,
                 _check_operation_id=False,
                 tx=tx,
@@ -119,7 +130,9 @@ class StoreTimerBackend:
                     tx,
                     row,
                     mark_timers=True,
-                    timer_armed_send_index=(int(row['send_index']) if interval_s is not None else None),
+                    timer_armed_send_index=(
+                        int(row['send_index']) if (interval_s is not None and not after_delivery) else None
+                    ),
                 )
             return created
 

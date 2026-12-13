@@ -2049,6 +2049,7 @@ class SessionStore:
             last_fired_at=value.get('last_fired_at'),
             created_at=int(value['created_at']),
             updated_at=int(value['updated_at']),
+            after_delivery=bool(value.get('after_delivery', False)),
         )
 
     def _timer_json_field(self, name: str, *, number: bool = False, alias: str = "") -> str:
@@ -2060,30 +2061,35 @@ class SessionStore:
     async def has_active_timers_tx(
         self, tx, session_id: str, *, include_periodic: bool = True,
     ) -> bool:
-        """Pure MVCC primary-key prefix check for any armed/firing timer on ``session_id``.
+        """Pure MVCC primary-key prefix check for any in-task armed/firing timer on ``session_id``.
 
-        When ``include_periodic=False`` (natural turn completion without ``pass_turn`` on a
-        later send), only one-shot timers (``interval_s is None``) suspend completion; leftover
-        periodic timers are auto-cancelled on terminal delivery instead of looping forever.
+        Timers created with ``after_delivery=True`` are post-completion follow-ups and never block
+        current task delivery. When ``include_periodic=False`` (natural turn completion without
+        ``pass_turn`` on a later send), only in-task one-shot timers (``interval_s is None``)
+        suspend completion; leftover in-task periodic timers are auto-cancelled on terminal delivery.
         """
-        if include_periodic:
-            row = await tx.fetchone(
-                f"SELECT 1 AS present FROM {self.t.session_runtime_state} "
-                f"WHERE session_id=? AND {self._timer_key_prefix_sql()} "
-                f"AND {self._timer_json_field('status')} IN ('armed','firing') LIMIT 1",
-                (session_id,),
-            )
-            return row is not None
         rows = await tx.fetchall(
             f"SELECT value_json FROM {self.t.session_runtime_state} "
             f"WHERE session_id=? AND {self._timer_key_prefix_sql()} "
             f"AND {self._timer_json_field('status')} IN ('armed','firing')",
             (session_id,),
         )
-        return any(_loads(row["value_json"]).get("interval_s") is None for row in rows)
+        for row in rows:
+            val = _loads(row["value_json"])
+            if val.get("after_delivery"):
+                continue
+            if include_periodic or val.get("interval_s") is None:
+                return True
+        return False
 
-    async def cancel_session_timers_tx(self, tx, session_ids) -> int:
-        """Cancel all armed/firing timers across ``session_ids`` inside the caller's transaction."""
+    async def cancel_session_timers_tx(
+        self, tx, session_ids, *, keep_after_delivery: bool = False,
+    ) -> int:
+        """Cancel armed/firing timers across ``session_ids`` inside the caller's transaction.
+
+        When ``keep_after_delivery=True`` (normal completed terminal delivery of an open child
+        session), timers armed with ``after_delivery=True`` are preserved so they can fire later.
+        """
         sids = tuple(dict.fromkeys(str(s) for s in session_ids if s))
         if not sids:
             return 0
@@ -2101,6 +2107,8 @@ class SessionStore:
         for row in rows:
             value = _loads(row["value_json"])
             if value.get("status") not in ("armed", "firing"):
+                continue
+            if keep_after_delivery and value.get("after_delivery"):
                 continue
             value["status"] = "cancelled"
             value["updated_at"] = now
@@ -2125,6 +2133,7 @@ class SessionStore:
 
     async def create_timer(
         self, session_id, *, due_at, note, interval_s=None,
+        after_delivery: bool = False,
         operation_id=None, _check_operation_id=True, tx=None,
     ):
         if tx is None:
@@ -2132,6 +2141,7 @@ class SessionStore:
                 await self._db.dialect.lock_state(tx, self.t.sessions, session_id)
                 return await self.create_timer(
                     session_id, due_at=due_at, note=note, interval_s=interval_s,
+                    after_delivery=after_delivery,
                     operation_id=operation_id, _check_operation_id=_check_operation_id, tx=tx,
                 )
         if operation_id and _check_operation_id:
@@ -2152,11 +2162,13 @@ class SessionStore:
         now = _now_ms()
         timer_id = max(last_seq, int(row['id'])) + 1
         await self._put_aux(tx, session_id, 'timer_seq', {'last_timer_id': timer_id})
-        value = dict(
+        value: dict[str, Any] = dict(
             session_id=session_id, timer_id=timer_id, due_at=int(due_at), note=note,
             status='armed', interval_s=interval_s, fire_count=0, last_fired_at=None,
             created_at=now, updated_at=now,
         )
+        if after_delivery:
+            value['after_delivery'] = True
         if operation_id:
             value['operation_id'] = str(operation_id)
         await self._put_aux(tx, session_id, f'timer:{timer_id}', value)

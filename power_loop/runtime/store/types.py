@@ -79,6 +79,7 @@ class TimerRow:
     last_fired_at: int | None
     created_at: int
     updated_at: int
+    after_delivery: bool = False
 
 
 @dataclass

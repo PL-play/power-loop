@@ -274,7 +274,11 @@ DEFAULT_TOOL_DEFINITIONS: list[ToolDefinition] = [
             "Manage your durable wake-up timers: action=schedule, list, or cancel (pass action "
             "explicitly; if omitted it is inferred from the args). action=schedule arms a wake-up — "
             "after delay_seconds you receive your note back as a message and can act on it (a "
-            "follow-up, a reminder); every_seconds makes it RECURRING until cancelled. action=list "
+            "follow-up, a reminder); every_seconds makes it RECURRING until cancelled. On a sub-agent "
+            "session, default after_delivery=false suspends task delivery until the timer fires; set "
+            "after_delivery=true to schedule a post-delivery follow-up check that does NOT block "
+            "returning your current task result and survives delivery (when woken later, calling "
+            "pass_turn with no output settles silently without waking the parent). action=list "
             "shows your wake-ups (#id, seconds until due, note); action=cancel disarms one by "
             "timer_id. Timers survive restarts. Workflows, sub-agents, background tasks and card "
             "submissions wake you automatically when they finish — don't set timers to watch them; "
@@ -292,6 +296,10 @@ DEFAULT_TOOL_DEFINITIONS: list[ToolDefinition] = [
                 "delay_seconds": {"type": "integer", "description": "Required for action=schedule: seconds until the FIRST fire (min 5, max 30 days)."},
                 "note": {"type": "string", "description": "Required for action=schedule: what future-you should do when woken. Be specific."},
                 "every_seconds": {"type": "integer", "description": "Optional for action=schedule: repeat every N seconds after each fire (fixed-delay) until cancelled. Omit for one-shot."},
+                "after_delivery": {
+                    "type": "boolean",
+                    "description": "Optional for action=schedule (default false): on a sub-agent session, set true for post-delivery follow-up checks so this timer does NOT block delivering your current result to the parent and is NOT cancelled upon delivery.",
+                },
                 "timer_id": {"type": "integer", "description": "Required for action=cancel: the #id from action=list or the schedule confirmation."},
             },
             "required": [],
