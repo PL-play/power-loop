@@ -54,6 +54,8 @@ def _tc(call_id: str, name: str, args: dict[str, Any]) -> dict[str, Any]:
 def _registry() -> ToolRegistry:
     reg = create_default_tool_registry(preset="core", bind=False)
     for defn in get_tool_definitions(include=["schedule_wakeup"]):
+        assert len(defn.description) <= 780, f"schedule_wakeup description too long ({len(defn.description)})"
+        assert "after_delivery" in defn.input_schema["properties"]
         reg.register(defn, DEFAULT_TOOL_HANDLERS[defn.name], overwrite=True)
     register_spawn_agent(reg, overwrite=True)
     register_ask_agent(reg, overwrite=True)

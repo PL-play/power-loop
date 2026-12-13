@@ -271,19 +271,14 @@ DEFAULT_TOOL_DEFINITIONS: list[ToolDefinition] = [
     ToolDefinition(pricing=Free("local"),
         name="schedule_wakeup",
         description=(
-            "Manage your durable wake-up timers: action=schedule, list, or cancel (pass action "
-            "explicitly; if omitted it is inferred from the args). action=schedule arms a wake-up — "
-            "after delay_seconds you receive your note back as a message and can act on it (a "
-            "follow-up, a reminder); every_seconds makes it RECURRING until cancelled. On a sub-agent "
-            "session, default after_delivery=false suspends task delivery until the timer fires; set "
-            "after_delivery=true to schedule a post-delivery follow-up check that does NOT block "
-            "returning your current task result and survives delivery (when woken later, calling "
-            "pass_turn with no output settles silently without waking the parent). action=list "
-            "shows your wake-ups (#id, seconds until due, note); action=cancel disarms one by "
-            "timer_id. Timers survive restarts. Workflows, sub-agents, background tasks and card "
-            "submissions wake you automatically when they finish — don't set timers to watch them; "
-            "use timers only when real time must pass. Requires the host to run a TimerRunner; "
-            "without one, wake-ups don't fire. Available to main and sub-agent sessions (not workflow leaves)."
+            "Manage durable wake-up timers: action=schedule, list, or cancel (inferred from args if omitted). "
+            "action=schedule arms a wake-up returning your note after delay_seconds; every_seconds repeats until cancelled. "
+            "On sub-agents, after_delivery=false (default) suspends task delivery until the timer fires; "
+            "after_delivery=true arms a post-delivery follow-up check that does NOT block returning your current result "
+            "and survives delivery (silent pass_turn when woken settles quietly without waking parent). "
+            "action=list shows active wake-ups; action=cancel disarms timer_id. "
+            "Do not poll workflows, sub-agents, background tasks, or cards — they wake you automatically. "
+            "Available to main and sub-agent sessions (not workflow leaves)."
         ),
         input_schema={
             "type": "object",
