@@ -15,6 +15,11 @@ from .interface import AnthropicChatConfig, LLMRequest, LLMResponse, LLMService,
 from .llm_utils import parse_json_from_model_output_detailed
 from .multimodal import render_message_content
 from .proxy_fallback import env_proxy_http_client
+from .thinking_control import (
+    apply_anthropic_thinking,
+    is_thinking_param_rejection,
+    mark_reason_unsupported,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -325,7 +330,9 @@ class AnthropicMessagesLLMService(LLMService):
                 return {"type": "tool", "name": str(choice["name"])}
         return None
 
-    def _request_kwargs(self, request: LLMRequest) -> dict[str, Any]:
+    def _prepare_request_kwargs(
+        self, request: LLMRequest
+    ) -> tuple[dict[str, Any], bool | None, float | None]:
         system, messages = self._system_and_messages(request)
         kwargs: dict[str, Any] = dict(request.extra or {})
         kwargs["model"] = request.model or self._cfg.model
@@ -333,8 +340,9 @@ class AnthropicMessagesLLMService(LLMService):
         kwargs["max_tokens"] = int(request.max_tokens if request.max_tokens is not None else self._cfg.max_tokens)
 
         temperature = request.temperature if request.temperature is not None else self._cfg.temperature
-        if temperature is not None:
-            kwargs["temperature"] = float(temperature)
+        orig_temp: float | None = float(temperature) if temperature is not None else None
+        if orig_temp is not None:
+            kwargs["temperature"] = orig_temp
         if system:
             kwargs["system"] = system
         tools = self._anthropic_tools(request.tools)
@@ -343,7 +351,29 @@ class AnthropicMessagesLLMService(LLMService):
         tool_choice = self._tool_choice(request.tool_choice)
         if tool_choice:
             kwargs["tool_choice"] = tool_choice
-        return kwargs
+
+        reason_value: bool | None = None
+        if "reason" in kwargs:
+            raw_reason = kwargs.pop("reason")
+            if isinstance(raw_reason, bool):
+                reason_value = raw_reason
+            elif raw_reason is not None:
+                reason_value = bool(raw_reason)
+        elif request.reason is not None:
+            reason_value = bool(request.reason)
+        elif getattr(self._cfg, "reason", None) is not None:
+            reason_value = bool(self._cfg.reason)
+
+        kwargs, injected_reason = apply_anthropic_thinking(
+            kwargs,
+            base_url=self._cfg.base_url,
+            model=str(kwargs.get("model") or ""),
+            reason=reason_value,
+        )
+        return kwargs, injected_reason, orig_temp
+
+    def _request_kwargs(self, request: LLMRequest) -> dict[str, Any]:
+        return self._prepare_request_kwargs(request)[0]
 
     async def complete(
         self,
@@ -354,8 +384,33 @@ class AnthropicMessagesLLMService(LLMService):
         on_stream_end: Callable[[LLMResponse], Any] | None = None,
     ) -> LLMResponse:
         client = self._ensure_client()
-        kwargs = self._request_kwargs(request)
-        response = await client.messages.create(**kwargs)
+        kwargs, injected_reason, orig_temp = self._prepare_request_kwargs(request)
+        try:
+            response = await client.messages.create(**kwargs)
+        except Exception as exc:
+            if injected_reason is not None and is_thinking_param_rejection(exc):
+                mark_reason_unsupported(
+                    self._cfg.base_url,
+                    str(kwargs.get("model") or ""),
+                    injected_reason,
+                )
+                logger.warning(
+                    "[llm:anthropic] endpoint=%s model=%s rejected reason=%s (%s); "
+                    "retrying without thinking params",
+                    self._cfg.base_url,
+                    kwargs.get("model"),
+                    injected_reason,
+                    exc,
+                )
+                retry_kwargs = dict(kwargs)
+                retry_kwargs.pop("thinking", None)
+                if orig_temp is None:
+                    retry_kwargs.pop("temperature", None)
+                else:
+                    retry_kwargs["temperature"] = orig_temp
+                response = await client.messages.create(**retry_kwargs)
+            else:
+                raise
         text, think, tool_calls = self._extract_response(response)
 
         if request.parse_json:

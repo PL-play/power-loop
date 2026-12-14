@@ -55,18 +55,33 @@ SPAWN_AGENT_DEFINITION = ToolDefinition(
                 "type": "string",
                 "description": "create only: optional short label for the child agent.",
             },
+            "definition": {
+                "type": "string",
+                "description": "create only: optional specialist agent definition name resolved via host definition_lookup.",
+            },
             "system_prompt": {
                 "type": "string",
-                "description": "create only: optional system prompt override.",
+                "description": "create only: optional role instructions (appended after any system_prompt_prefix or definition base prompt).",
+            },
+            "system_prompt_prefix": {
+                "type": "string",
+                "description": (
+                    "create only: optional override for the host default system_prompt_prefix "
+                    '(omit to inherit default prefix; pass "" to suppress it for lightweight sub-tasks).'
+                ),
             },
             "tools": {
                 "type": "array",
                 "items": {"type": "string"},
-                "description": "create only: optional whitelist of tool names from the parent registry.",
+                "description": "create only: optional whitelist of tool names (narrowing parent or definition grant).",
             },
             "max_rounds": {
                 "type": "integer",
                 "description": f"create only: maximum rounds (default {DEFAULT_MAX_ROUNDS}, min 1).",
+            },
+            "thinking": {
+                "type": "boolean",
+                "description": "create only: optional thinking/CoT toggle (true=enable, false=disable; defaults to definition or parent).",
             },
             "output_schema": {
                 "type": "object",
@@ -118,6 +133,7 @@ async def _handle_spawn_agent(
     _require_note: bool = False,
     _default_system_prompt_prefix: str | None = None,
     _max_active_children: int | None = None,
+    _definition_lookup: Any = None,
     **kwargs: Any,
 ) -> str:
     loop = get_current_loop()
@@ -235,9 +251,21 @@ async def _handle_spawn_agent(
     if not task:
         return "Error: spawn_agent requires 'task'."
 
+    raw_def = kwargs.get("definition")
+    if raw_def is not None and not isinstance(raw_def, str):
+        return "Error: spawn_agent 参数有误，子 agent 没有启动：definition must be a string"
+    clean_def = raw_def.strip() if isinstance(raw_def, str) and raw_def.strip() else None
+
+    raw_thinking = kwargs.get("thinking")
+    if raw_thinking is not None and not isinstance(raw_thinking, bool):
+        return "Error: spawn_agent 参数有误，子 agent 没有启动：thinking must be a boolean"
+
+    raw_max_rounds = kwargs.get("max_rounds")
     try:
-        eff_max_rounds = child_tasks.parse_strict_int(
-            kwargs.get("max_rounds"), name="max_rounds", default=DEFAULT_MAX_ROUNDS, minimum=1,
+        caller_max_rounds = (
+            child_tasks.parse_strict_int(raw_max_rounds, name="max_rounds", minimum=1)
+            if raw_max_rounds is not None
+            else None
         )
     except ValueError as exc:
         return f"Error: spawn_agent 参数有误，子 agent 没有启动：{exc}"
@@ -256,19 +284,52 @@ async def _handle_spawn_agent(
     raw_sp = kwargs.get("system_prompt")
     if raw_sp is not None and not isinstance(raw_sp, str):
         return "Error: spawn_agent 参数有误，子 agent 没有启动：system_prompt must be a string"
+    raw_prefix = kwargs.get("system_prompt_prefix")
+    if raw_prefix is not None and not isinstance(raw_prefix, str):
+        return "Error: spawn_agent 参数有误，子 agent 没有启动：system_prompt_prefix must be a string"
 
+    if clean_def is not None:
+        overrides: dict[str, Any] = {
+            "name": raw_name.strip() if isinstance(raw_name, str) and raw_name.strip() else None,
+            "system_prompt": raw_sp.strip() if isinstance(raw_sp, str) and raw_sp.strip() else None,
+            "system_prompt_prefix": raw_prefix,
+            "tools": kwargs.get("tools"),
+            "max_rounds": caller_max_rounds,
+            "thinking": raw_thinking,
+            "output_schema": output_schema,
+            "note": note or None,
+        }
+        try:
+            result = await child_tasks.create(
+                loop,
+                None,
+                task,
+                max_active_children=_max_active_children,
+                definition=clean_def,
+                definition_lookup=_definition_lookup,
+                definition_overrides=overrides,
+            )
+            return json.dumps(result, ensure_ascii=False)
+        except (AgentSpecError, ValueError, TypeError) as exc:
+            return "Error: " + str(exc)
+
+    eff_max_rounds = caller_max_rounds if caller_max_rounds is not None else DEFAULT_MAX_ROUNDS
     try:
-        prefix = (
-            _default_system_prompt_prefix.strip()
-            if isinstance(_default_system_prompt_prefix, str) and _default_system_prompt_prefix.strip()
-            else None
-        )
+        if raw_prefix is not None:
+            prefix = raw_prefix.strip() or None
+        else:
+            prefix = (
+                _default_system_prompt_prefix.strip()
+                if isinstance(_default_system_prompt_prefix, str) and _default_system_prompt_prefix.strip()
+                else None
+            )
         spec = AgentSpec(
             name=(raw_name.strip() if isinstance(raw_name, str) and raw_name.strip() else "delegate"),
             system_prompt=(raw_sp if isinstance(raw_sp, str) and raw_sp.strip() else _DEFAULT_SUB_SYSTEM_PROMPT),
             system_prompt_prefix=prefix,
             tools=kwargs.get("tools"),
             max_rounds=eff_max_rounds,
+            reason=raw_thinking,
             output_schema=output_schema,
             lifecycle="linked",
             note=note or None,
@@ -294,6 +355,7 @@ def register_spawn_agent(
     require_note: bool = False,
     default_system_prompt_prefix: str | None = None,
     max_active_children: int | None = None,
+    definition_lookup: Any = None,
 ) -> None:
     """Register the 6-action ``spawn_agent`` lifecycle tool on ``registry``."""
     from power_loop.runtime.child_tasks import normalize_max_active_children
@@ -307,12 +369,13 @@ def register_spawn_agent(
 
     definition = SPAWN_AGENT_DEFINITION
     handler = _handle_spawn_agent
-    if require_note or clean_prefix or clean_max_children is not None:
+    if require_note or clean_prefix or clean_max_children is not None or definition_lookup is not None:
         async def _configured_handler(**kwargs: Any) -> str:
             return await _handle_spawn_agent(
                 _require_note=require_note,
                 _default_system_prompt_prefix=clean_prefix,
                 _max_active_children=clean_max_children,
+                _definition_lookup=definition_lookup,
                 **kwargs,
             )
 

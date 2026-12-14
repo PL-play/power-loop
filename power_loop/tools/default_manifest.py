@@ -233,15 +233,18 @@ DEFAULT_TOOL_DEFINITIONS: list[ToolDefinition] = [
     ToolDefinition(pricing=Free("local"),
         name="note",
         description=(
-            "Manage your persistent notes with one action: add, update, delete, or list. Notes "
-            "survive context compaction. Use action=add with content for a durable fact, preference, "
-            "or ongoing task state; action=list to read notes and obtain their #ids; action=update "
-            "with note_id plus content and/or pinned to keep memory current; action=delete with "
-            "note_id for stale memory. Keep notes short and self-contained; use pinned=true only for "
-            "notes that must never be hidden or auto-evicted.\n"
-            "边界：**会过期的运行时状态不要写进 note**——后台 task_id、workflow run id、任务进度，"
-            "那些是待办的 owner/ref 与平台自己的台账在管，任务跑完你写的那条就成了没人删的垃圾。"
-            "note 只放「以后还成立」的事实与决定。例外：平台自动写进来的 workflow 记录（若有），run 结束后可以删。"
+            "Manage persistent session/project memory notes: action=add, update, delete, or list "
+            "(survives context projection & compaction).\n"
+            "- Keyed upsert: pass optional `key` (e.g. project slug or topic like 'little-stove' or 'privacy') "
+            "on add/update to overwrite the same note in-place and avoid conflicting duplicate notes; "
+            "delete accepts `note_id` or `key`.\n"
+            "- Auto-expiry: pass `ttl_minutes` for temporary debugging hypotheses or short-lived reminders so they "
+            "expire automatically (`ttl_minutes=0` on update clears expiry).\n"
+            "- Scope boundary: store ONLY non-derivable decisions, user/parent constraints, verified external facts, "
+            "and project anchors (`slug`/`app_id`). NEVER copy code/API signatures readable from disk, and NEVER store "
+            "transient background `task_id` / workflow `run_id` or step progress (managed by todo & inflight).\n"
+            "- Ground-truth rule: current disk files and live state ALWAYS win over older notes — whenever a decision "
+            "or schema changes, or a note conflicts with current files, update or delete the note immediately."
         ),
         input_schema={
             "type": "object",
@@ -253,7 +256,11 @@ DEFAULT_TOOL_DEFINITIONS: list[ToolDefinition] = [
                 },
                 "note_id": {
                     "type": "integer",
-                    "description": "Required for delete; for update obtain it with action=list — an update WITHOUT note_id is recorded as a new note (receipt returns its #id with a warning).",
+                    "description": "Note #id for update/delete (optional when `key` is provided).",
+                },
+                "key": {
+                    "type": "string",
+                    "description": "Optional semantic key (<=64 single-line chars) for in-place upsert on add/update, or target lookup on update/delete.",
                 },
                 "content": {
                     "type": "string",
@@ -262,6 +269,10 @@ DEFAULT_TOOL_DEFINITIONS: list[ToolDefinition] = [
                 "pinned": {
                     "type": "boolean",
                     "description": "Optional pin state for add/update.",
+                },
+                "ttl_minutes": {
+                    "type": "integer",
+                    "description": "Optional auto-expiry in minutes (1..43200) for temporary hypotheses/reminders; pass 0 on update to clear expiry.",
                 },
             },
             "required": ["action"],

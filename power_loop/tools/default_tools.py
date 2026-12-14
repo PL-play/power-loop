@@ -1576,6 +1576,8 @@ async def run_note(
     note_id: int | None = None,
     content: str | None = None,
     pinned: bool | None = None,
+    key: str | None = None,
+    ttl_minutes: int | None = None,
 ) -> str:
     """Execute one action of the model-facing persistent-note tool."""
     from power_loop.runtime.notes import add_note_checked, render_notes, update_note_checked
@@ -1583,37 +1585,85 @@ async def run_note(
     operation = str(action or "").strip().lower()
     store, sid = _notes_store_and_session()
     policy = _notes_policy()
+
+    def _tag_str(row_key: str | None, ttl_m: int | None) -> str:
+        parts: list[str] = []
+        if row_key:
+            parts.append(f"[key={row_key}]")
+        if ttl_m is not None and ttl_m > 0:
+            parts.append(f"[ttl={ttl_m}m]")
+        return (" " + " ".join(parts)) if parts else ""
+
     if operation == "add":
         if content is None:
             raise ValueError("note action=add requires content")
-        row = await add_note_checked(store, sid, content, pinned=bool(pinned), policy=policy)
+        row = await add_note_checked(
+            store, sid, content, pinned=bool(pinned), key=key, ttl_minutes=ttl_minutes, policy=policy
+        )
         count = await store.count_notes(sid)
-        return f"noted as #{row.note_id} ({count}/{policy.max_notes} notes used)"
+        return f"noted as #{row.note_id}{_tag_str(row.key, ttl_minutes)} ({count}/{policy.max_notes} notes used)"
     if operation == "update":
+        if note_id is None and isinstance(key, str) and key.strip():
+            norm_k = key.strip()
+            existing = next((n for n in await store.list_notes(sid) if n.key == norm_k), None)
+            if existing is not None:
+                await update_note_checked(
+                    store,
+                    sid,
+                    existing.note_id,
+                    content=content,
+                    pinned=pinned,
+                    ttl_minutes=ttl_minutes,
+                    policy=policy,
+                )
+                return f"note #{existing.note_id}{_tag_str(existing.key, ttl_minutes)} updated"
+            if not str(content or "").strip():
+                raise ValueError(f"note with key '{norm_k}' does not exist; pass content to create it")
+            row = await add_note_checked(
+                store, sid, content, pinned=bool(pinned), key=norm_k, ttl_minutes=ttl_minutes, policy=policy
+            )
+            count = await store.count_notes(sid)
+            return f"noted as #{row.note_id}{_tag_str(row.key, ttl_minutes)} ({count}/{policy.max_notes} notes used)"
         if note_id is None:
             # 6.22.0: update without an id used to raise; the model routinely ignored the error and the
             # memory was lost. Record it as a new note and say so — the id comes back in the receipt.
             if not str(content or "").strip():
-                raise ValueError("note action=update without note_id needs content (or use action=list to find the #id)")
-            row = await add_note_checked(store, sid, content, pinned=bool(pinned), policy=policy)
+                raise ValueError("note action=update without note_id or key needs content (or use action=list to find the #id)")
+            row = await add_note_checked(
+                store, sid, content, pinned=bool(pinned), key=key, ttl_minutes=ttl_minutes, policy=policy
+            )
             count = await store.count_notes(sid)
-            return (f"warning: update had no note_id, so this was recorded as a NEW note #{row.note_id} "
-                    f"({count}/{policy.max_notes} used). Pass note_id=#{row.note_id} to change it later; "
-                    "if you meant an older note, list notes, update that one and delete this duplicate.")
+            return (
+                f"warning: update had no note_id, so this was recorded as a NEW note #{row.note_id} "
+                f"({count}/{policy.max_notes} used). Pass note_id=#{row.note_id} or a semantic key to update in-place; "
+                "if you meant an older note, list notes, update that one and delete this duplicate."
+            )
         await update_note_checked(
-            store, sid, int(note_id), content=content, pinned=pinned, policy=policy
+            store,
+            sid,
+            int(note_id),
+            content=content,
+            pinned=pinned,
+            key=key,
+            ttl_minutes=ttl_minutes,
+            policy=policy,
         )
-        return f"note #{note_id} updated"
+        return f"note #{note_id}{_tag_str(key.strip() if isinstance(key, str) and key.strip() else None, ttl_minutes)} updated"
     if operation == "delete":
+        if note_id is None and isinstance(key, str) and key.strip():
+            deleted = await store.delete_note_by_key(sid, key)
+            if deleted is None:
+                raise ValueError(f"note with key '{key.strip()}' does not exist")
+            return f"note #{deleted.note_id} [key={deleted.key}] deleted ({await store.count_notes(sid)} remaining)"
         if note_id is None:
-            raise ValueError("note action=delete requires note_id")
+            raise ValueError("note action=delete requires note_id or key")
         if not await store.delete_note(sid, int(note_id)):
             raise ValueError(f"note #{note_id} does not exist")
         return f"note #{note_id} deleted ({await store.count_notes(sid)} remaining)"
     if operation == "list":
         notes = await store.list_notes(sid)
         if not notes:
-            return "(no notes yet — use note(action=add, content=...) to remember durable facts)"
+            return "(no notes yet — use note(action=add, key=..., content=...) to remember durable facts)"
         return render_notes(notes, policy=policy)
     raise ValueError("note action must be one of: add, update, delete, list")
 
@@ -2093,7 +2143,12 @@ async def _h_todo(**kw: Any) -> Any:
 
 async def _h_note(**kw: Any) -> Any:
     return await run_note(
-        kw["action"], kw.get("note_id"), kw.get("content"), kw.get("pinned")
+        kw["action"],
+        kw.get("note_id"),
+        kw.get("content"),
+        kw.get("pinned"),
+        key=kw.get("key"),
+        ttl_minutes=kw.get("ttl_minutes"),
     )
 
 

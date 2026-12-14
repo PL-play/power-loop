@@ -82,7 +82,8 @@ _LOOP_OUTPUTS = {"converged": {"type": "boolean", "description": "最后一轮�
                  "why": {"type": "string", "description": "until 最后一次的判断说明"}}
 _LOOP_MATRIX_OUTPUTS = {"items": {"type": "array", "description": "每个条目一份 {converged, iterations, why, last}"}}
 _JOB_KEYS = {"name", "uses", "prompt", "needs", "with", "continue-on-error", "retry", "fallback",
-             "output-file", "strategy", "continuation", "tools", "role-mode", "skills", "outputs", "if"}
+             "output-file", "strategy", "continuation", "tools", "role-mode", "skills", "outputs", "if",
+             "thinking", "reason", "system-prompt-prefix", "system_prompt_prefix"}
 
 #: `uses: skill:` 的角色开关住在 charter 的 frontmatter 里（平台钉死那份）——job 上再写一遍
 #: 会出现两个真相源。就地写的角色（prompt: / uses: file:）才允许在 job 上写。
@@ -149,6 +150,8 @@ class _Job:
     job_role_mode: str | None = None         # 仅就地角色：assigned | discovery
     job_outputs: dict[str, dict[str, Any]] | None = None   # 仅就地角色：结构化输出（design/170 §2）
     if_expr: str | None = None                # 条件（design/170 第二批）：编成节点的 when
+    job_reason: bool | None = None            # 可选：叶子思考模式开关（thinking / reason）
+    job_system_prompt_prefix: str | None = None  # 可选：覆盖或清空（""）宿主默认叶子系统提示词前缀
     loop_id: str | None = None                # 属于哪个循环（design/170 第三批）
     loop_matrix_var: str | None = None        # 所在循环带 matrix 时的变量名（体内 ${{ matrix.x }} 用）
     is_loop: bool = False                     # 这是循环本身（编译期的占位 job，不是叶子）
@@ -1547,6 +1550,39 @@ def compile_workflow_yaml(
         if not isinstance(with_raw, dict):
             problems.append(f"{where}: with 必须是对象。")
             with_raw = {}
+        job_reason: bool | None = None
+        has_thinking = "thinking" in raw and raw.get("thinking") is not None
+        has_reason = "reason" in raw and raw.get("reason") is not None
+        if has_thinking and not isinstance(raw.get("thinking"), bool):
+            problems.append(f"{where}: thinking 必须是布尔值（true/false）。")
+        if has_reason and not isinstance(raw.get("reason"), bool):
+            problems.append(f"{where}: reason 必须是布尔值（true/false）。")
+        if has_thinking and has_reason and isinstance(raw.get("thinking"), bool) and isinstance(raw.get("reason"), bool):
+            if raw["thinking"] != raw["reason"]:
+                problems.append(f"{where}: thinking 与 reason 同时设置但取值冲突。")
+        if has_thinking and isinstance(raw.get("thinking"), bool):
+            job_reason = raw["thinking"]
+        elif has_reason and isinstance(raw.get("reason"), bool):
+            job_reason = raw["reason"]
+        job_system_prompt_prefix: str | None = None
+        has_kebab_prefix = "system-prompt-prefix" in raw and raw.get("system-prompt-prefix") is not None
+        has_snake_prefix = "system_prompt_prefix" in raw and raw.get("system_prompt_prefix") is not None
+        if has_kebab_prefix and not isinstance(raw.get("system-prompt-prefix"), str):
+            problems.append(f'{where}: system-prompt-prefix 必须是字符串（传 "" 可清空默认前缀）。')
+        if has_snake_prefix and not isinstance(raw.get("system_prompt_prefix"), str):
+            problems.append(f'{where}: system_prompt_prefix 必须是字符串（传 "" 可清空默认前缀）。')
+        if (
+            has_kebab_prefix
+            and has_snake_prefix
+            and isinstance(raw.get("system-prompt-prefix"), str)
+            and isinstance(raw.get("system_prompt_prefix"), str)
+            and raw["system-prompt-prefix"].strip() != raw["system_prompt_prefix"].strip()
+        ):
+            problems.append(f"{where}: system-prompt-prefix 与 system_prompt_prefix 同时设置但取值冲突。")
+        if has_kebab_prefix and isinstance(raw.get("system-prompt-prefix"), str):
+            job_system_prompt_prefix = raw["system-prompt-prefix"].strip()
+        elif has_snake_prefix and isinstance(raw.get("system_prompt_prefix"), str):
+            job_system_prompt_prefix = raw["system_prompt_prefix"].strip()
         jobs[job_id] = _Job(
             job_id=job_id,
             name=str(raw.get("name") or job_id),
@@ -1565,6 +1601,8 @@ def compile_workflow_yaml(
             job_role_mode=role_mode,
             job_outputs=_parse_job_outputs(raw.get("outputs"), where, problems),
             if_expr=(str(raw["if"]).strip() or None) if raw.get("if") is not None else None,
+            job_reason=job_reason,
+            job_system_prompt_prefix=job_system_prompt_prefix,
         )
 
     if not jobs:
@@ -1807,6 +1845,12 @@ def compile_workflow_yaml(
             "spec": {
                 "name": job.name or act.name or job.job_id,
                 **({"tools": act.tools} if act.tools is not None else {}),
+                **({"reason": job.job_reason} if job.job_reason is not None else {}),
+                **(
+                    {"system_prompt_prefix": job.job_system_prompt_prefix}
+                    if job.job_system_prompt_prefix is not None
+                    else {}
+                ),
                 # charter 哨兵：正文由平台在 spec_transform 注入并盖哈希戳（app/tools/workflow.py）；
                 # 就地角色则是正文本身。
                 "system_prompt": act.inline_body if act.inline_body is not None else act.charter_ref,

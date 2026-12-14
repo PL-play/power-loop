@@ -52,6 +52,9 @@ class AgentLoopConfig:
     #: a sub-agent / workflow step can run on a different model than the global
     #: one. ``None`` → use the LLM service's configured model.
     model: str | None = None
+    #: Optional thinking/CoT toggle forwarded to every LLMRequest of this loop
+    #: (True=enable, False=disable, None=use service/provider default).
+    reason: bool | None = None
     #: OpenAI-compatible ``response_format`` (e.g. a json_schema dict from
     #: ``StructuredOutputSpec.to_openai_response_format()``), forwarded on the
     #: main generation call so the provider returns structured output. ``None``

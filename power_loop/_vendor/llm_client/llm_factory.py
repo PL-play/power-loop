@@ -26,6 +26,12 @@ from .exact_json import configure_http_client, exact_event
 from .interface import LLMRequest, LLMResponse, LLMService, LLMStreamChunk, LLMTokenUsage, OpenAICompatibleChatConfig
 from .llm_utils import parse_json_from_model_output_detailed
 from .proxy_fallback import env_proxy_http_client
+from .thinking_control import (
+    apply_openai_thinking,
+    is_thinking_param_rejection,
+    mark_reason_unsupported,
+    strip_openai_thinking_keys,
+)
 
 if TYPE_CHECKING:
     from openai.types.chat import ChatCompletionChunk
@@ -288,14 +294,15 @@ class OpenAICompatibleChatLLMService(LLMService):
                 await asyncio.sleep(delay)
         raise cast(Exception, last_err)
 
-    def _request_kwargs(self, request: LLMRequest) -> dict[str, Any]:  # noqa: C901
+    def _prepare_request_kwargs(self, request: LLMRequest) -> tuple[dict[str, Any], bool | None, bool]:  # noqa: C901
         """
-        Map `LLMRequest` into kwargs for OpenAI-compatible chat.completions.create.
+        Map `LLMRequest` into kwargs for OpenAI-compatible chat.completions.create,
+        returning ``(kwargs, injected_reason, injected_reasoning_effort)``.
         Falls back to self._cfg for default settings.
         """
         out: dict[str, Any] = merge_request_extra(getattr(self._cfg, "request_extra", None), request.extra)
         out["model"] = request.model if request.model else self._cfg.model
-        
+
         req_temp = request.temperature if request.temperature is not None else self._cfg.temperature
         if req_temp is not None:
             out["temperature"] = float(req_temp)
@@ -311,17 +318,22 @@ class OpenAICompatibleChatLLMService(LLMService):
 
         reason_value: bool | None = None
         if "reason" in out:
-            reason_value = bool(out.pop("reason"))
+            raw_reason = out.pop("reason")
+            if isinstance(raw_reason, bool):
+                reason_value = raw_reason
+            elif raw_reason is not None:
+                reason_value = bool(raw_reason)
         elif request.reason is not None:
             reason_value = bool(request.reason)
+        elif getattr(self._cfg, "reason", None) is not None:
+            reason_value = bool(self._cfg.reason)
 
-        if reason_value is not None:
-            extra_body = out.get("extra_body")
-            if not isinstance(extra_body, dict):
-                extra_body = {}
-            if "reason" not in extra_body:
-                extra_body["reason"] = reason_value
-            out["extra_body"] = extra_body
+        out, injected_reason, injected_effort = apply_openai_thinking(
+            out,
+            base_url=self._cfg.base_url,
+            model=str(out.get("model") or ""),
+            reason=reason_value,
+        )
 
         if request.tools is not None:
             out["tools"] = request.tools
@@ -329,7 +341,11 @@ class OpenAICompatibleChatLLMService(LLMService):
             out["tool_choice"] = request.tool_choice
         if request.response_format is not None:
             out["response_format"] = request.response_format
-        return out
+        return out, injected_reason, injected_effort
+
+    def _request_kwargs(self, request: LLMRequest) -> dict[str, Any]:
+        """Map `LLMRequest` into kwargs for OpenAI-compatible chat.completions.create."""
+        return self._prepare_request_kwargs(request)[0]
 
     def _build_resume_request(self, request: LLMRequest, partial_text: str) -> LLMRequest:
         resumed_messages = list(request.messages or [])
@@ -432,11 +448,12 @@ class OpenAICompatibleChatLLMService(LLMService):
         # json_schema only to a model that declares it; otherwise the schema rides in the system
         # prompt. Done once here so kwargs, rendering and a stream resume all see the same request.
         request = request.with_structured_fallback(self._capabilities.for_model(request.model))
-        kwargs = self._request_kwargs(request)
+        kwargs, injected_reason, injected_effort = self._prepare_request_kwargs(request)
 
         stream_kwargs = dict(kwargs)
         stream_kwargs["stream"] = True
         stream_kwargs.setdefault("stream_options", {"include_usage": True})
+        emitted_any = False
 
         last_event: ChatCompletionChunk | None = None
         final_usage: LLMTokenUsage | None = None
@@ -682,10 +699,34 @@ class OpenAICompatibleChatLLMService(LLMService):
             async def _open_stream(_msgs=rendered_messages, _kw=stream_kwargs) -> Any:
                 return await client.chat.completions.create(messages=_msgs, **_kw)
 
-            stream: Any = await self._with_retries(
-                _open_stream,
-                method="stream_open",
-            )
+            try:
+                stream: Any = await self._with_retries(
+                    _open_stream,
+                    method="stream_open",
+                )
+            except Exception as exc:
+                if injected_reason is not None and is_thinking_param_rejection(exc):
+                    mark_reason_unsupported(
+                        self._cfg.base_url,
+                        str(stream_kwargs.get("model") or ""),
+                        injected_reason,
+                    )
+                    logger.warning(
+                        "[llm:stream] endpoint=%s model=%s rejected reason=%s (%s); "
+                        "retrying without thinking params",
+                        self._cfg.base_url,
+                        stream_kwargs.get("model"),
+                        injected_reason,
+                        exc,
+                    )
+                    stream_kwargs = strip_openai_thinking_keys(
+                        stream_kwargs,
+                        strip_reasoning_effort=injected_effort,
+                    )
+                    injected_reason = None
+                    injected_effort = False
+                    continue
+                raise
 
             try:
                 async with _closing_stream(stream) as active_stream:
@@ -732,6 +773,7 @@ class OpenAICompatibleChatLLMService(LLMService):
                             response_metrics.add(event)
 
                         if delta_text or delta_think or delta_tool_calls:
+                            emitted_any = True
                             if delta_text:
                                 aggregated_text += str(delta_text)
                             yield LLMStreamChunk(
@@ -745,6 +787,27 @@ class OpenAICompatibleChatLLMService(LLMService):
                             )
                 break
             except Exception as e:
+                if not emitted_any and injected_reason is not None and is_thinking_param_rejection(e):
+                    mark_reason_unsupported(
+                        self._cfg.base_url,
+                        str(stream_kwargs.get("model") or ""),
+                        injected_reason,
+                    )
+                    logger.warning(
+                        "[llm:stream] endpoint=%s model=%s rejected reason=%s during stream start (%s); "
+                        "retrying without thinking params",
+                        self._cfg.base_url,
+                        stream_kwargs.get("model"),
+                        injected_reason,
+                        e,
+                    )
+                    stream_kwargs = strip_openai_thinking_keys(
+                        stream_kwargs,
+                        strip_reasoning_effort=injected_effort,
+                    )
+                    injected_reason = None
+                    injected_effort = False
+                    continue
                 if not resume_enabled or restart_count >= max_restarts:
                     raise
                 restart_count += 1

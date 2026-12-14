@@ -537,6 +537,8 @@ class OpenAICompatibleChatConfig:
     # pipeline's per-call LLMRequest.
     request_extra: dict[str, Any] = field(default_factory=dict)
     response_extraction: dict[str, Any] = field(default_factory=dict)
+    # Optional default thinking/CoT switch (True=enable, False=disable, None=provider default).
+    reason: bool | None = None
 
     @property
     def is_ready(self) -> bool:
@@ -557,6 +559,8 @@ class AnthropicChatConfig:
     #: unrendered and got dropped as "unsupported content block".
     capabilities: dict[str, Any] = field(default_factory=dict)
     response_extraction: dict[str, Any] = field(default_factory=dict)
+    # Optional default thinking/CoT switch (True=enable, False=disable, None=provider default).
+    reason: bool | None = None
 
     @property
     def is_ready(self) -> bool:

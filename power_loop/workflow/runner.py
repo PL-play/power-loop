@@ -320,7 +320,7 @@ class DurableExecutor:
                 name: getattr(config, name)
                 for name in (
                     "model", "temperature", "max_tokens", "max_rounds", "max_tokens_per_run",
-                    "system_prompt", "response_format",
+                    "system_prompt", "response_format", "reason",
                 )
             },
         )

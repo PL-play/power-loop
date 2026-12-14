@@ -379,3 +379,107 @@ async def test_run_note_update_without_id_records_new_note(store) -> None:
         from power_loop.core.agent_context import reset_current_loop, reset_session_id
         reset_session_id(tok_s)
         reset_current_loop(tok_l)
+
+
+@pytest.mark.asyncio
+async def test_note_key_upsert_and_ttl_auto_expiry(store) -> None:
+    """14.11.0: semantic key upserts in-place (even at max_notes), delete by key, and ttl_minutes auto-expires."""
+    from types import SimpleNamespace
+
+    from power_loop.core.agent_context import (
+        reset_current_loop,
+        reset_session_id,
+        set_current_loop,
+        set_session_id,
+    )
+    from power_loop.tools.default_tools import run_note
+
+    from .session_native_fixture import new_session
+
+    sid = (await new_session(store)).session_id
+    policy = NotesPolicy(max_notes=2)
+    fake_loop = SimpleNamespace(store=store, config=SimpleNamespace(notes_policy=policy))
+    tok_l = set_current_loop(fake_loop)  # type: ignore[arg-type]
+    tok_s = set_session_id(sid)
+    try:
+        r1 = await run_note("add", key="little-stove", content="v1 draft")
+        assert "#1 [key=little-stove]" in r1 and "1/2" in r1
+        r2 = await run_note("add", key="privacy", content="diary is private")
+        assert "#2 [key=privacy]" in r2 and "2/2" in r2
+
+        # At max_notes=2, adding/updating an existing key succeeds in-place without duplicate notes!
+        r3 = await run_note("add", key="little-stove", content="v2 published #100367")
+        assert "#1 [key=little-stove]" in r3 and "2/2" in r3
+        r4 = await run_note("update", key="little-stove", content="v3 hotfix #100368", ttl_minutes=30)
+        assert "#1 [key=little-stove]" in r4 and "[ttl=30m]" in r4
+        listed = await run_note("list")
+        assert "#1 [key=little-stove] [ttl=" in listed
+        assert "v3 hotfix #100368" in listed
+        assert "v1 draft" not in listed
+
+        # Clearing TTL with ttl_minutes=0 on update removes expiry
+        await run_note("update", key="little-stove", ttl_minutes=0)
+        notes_after_clear = await store.list_notes(sid)
+        stove = next(n for n in notes_after_clear if n.key == "little-stove")
+        assert stove.expires_at is None
+
+        # Delete by key
+        r_del = await run_note("delete", key="privacy")
+        assert "#2 [key=privacy] deleted" in r_del
+        assert await store.count_notes(sid) == 1
+
+        # Expired TTL note is lazily pruned on list_notes / count_notes
+        past_ms = 1_000_000  # epoch ms far in the past
+        await store.add_note(sid, "temp hypothesis", key="hyp:chart", expires_at=past_ms)
+        assert await store.count_notes(sid) == 1
+        assert [n.key for n in await store.list_notes(sid)] == ["little-stove"]
+    finally:
+        reset_session_id(tok_s)
+        reset_current_loop(tok_l)
+
+
+@pytest.mark.asyncio
+async def test_default_tool_handler_note_forwards_key_and_ttl(store) -> None:
+    """14.11.1 regression: DEFAULT_TOOL_HANDLERS['note'] must forward key and ttl_minutes."""
+    from types import SimpleNamespace
+
+    from power_loop.core.agent_context import (
+        reset_current_loop,
+        reset_session_id,
+        set_current_loop,
+        set_session_id,
+    )
+    from power_loop.tools.default_tools import DEFAULT_TOOL_HANDLERS
+
+    from .session_native_fixture import new_session
+
+    sid = (await new_session(store)).session_id
+    fake_loop = SimpleNamespace(store=store, config=SimpleNamespace(notes_policy=NotesPolicy(max_notes=2)))
+    tok_l = set_current_loop(fake_loop)  # type: ignore[arg-type]
+    tok_s = set_session_id(sid)
+    handler = DEFAULT_TOOL_HANDLERS["note"]
+    try:
+        r1 = await handler(action="add", key="slug", ttl_minutes=30, content="v1 draft")
+        assert "#1 [key=slug] [ttl=30m]" in r1
+        notes = await store.list_notes(sid)
+        assert len(notes) == 1
+        assert notes[0].key == "slug"
+        assert notes[0].expires_at is not None
+
+        # Second add with same key overwrites note #1 in-place rather than creating #2
+        r2 = await handler(action="add", key="slug", ttl_minutes=60, content="v2 published")
+        assert "#1 [key=slug] [ttl=60m]" in r2
+        notes2 = await store.list_notes(sid)
+        assert len(notes2) == 1
+        assert notes2[0].note_id == 1
+        assert notes2[0].key == "slug"
+        assert notes2[0].content == "v2 published"
+        assert notes2[0].expires_at is not None
+
+        # Delete by key via handler
+        r3 = await handler(action="delete", key="slug")
+        assert "#1 [key=slug] deleted" in r3
+        assert await store.count_notes(sid) == 0
+    finally:
+        reset_session_id(tok_s)
+        reset_current_loop(tok_l)

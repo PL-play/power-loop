@@ -257,6 +257,7 @@ class RequestOptions:
     tools: tuple[str, ...] | None = None
     system_prompt: str | None = None
     response_format: dict | None = None
+    reason: bool | None = None
     history: bool = True
     representation_ref: str | None = None
     metadata: dict | None = None

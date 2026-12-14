@@ -169,15 +169,15 @@ def _call_load_spec(loader: Callable[..., Any], ref: str, args: dict[str, Any], 
 
 
 def _apply_leaf_system_prompt_prefix(node: WorkflowNode, prefix: str) -> WorkflowNode:
-    """Attach a host-configured fixed system-prompt prefix to every leaf AgentNode."""
-    from power_loop.runtime.spec import compose_system_prompt
-
+    """Attach a host-configured default system-prompt prefix to every leaf AgentNode
+    that has not explicitly overridden or suppressed ``spec.system_prompt_prefix``.
+    """
     if isinstance(node, AgentNode):
-        merged_prefix = (
-            compose_system_prompt(node.spec.system_prompt_prefix, prefix)
-            if node.spec.system_prompt_prefix and node.spec.system_prompt_prefix.strip()
-            else prefix
-        )
+        # None -> inherit host default prefix; "" -> explicitly suppressed; "..." -> custom override.
+        if node.spec.system_prompt_prefix is None:
+            merged_prefix: str | None = prefix
+        else:
+            merged_prefix = node.spec.system_prompt_prefix.strip()
         updated_spec = replace(node.spec, system_prompt_prefix=merged_prefix)
         updated_fallback = (
             _apply_leaf_system_prompt_prefix(node.fallback, prefix)

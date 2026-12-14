@@ -26,12 +26,33 @@ dropped to make room (pinned notes are never auto-evicted).
 
 from __future__ import annotations
 
+import time
 from dataclasses import dataclass
 from typing import Any, Literal
 
 from power_loop.runtime.memory import LoopMessage
 from power_loop.runtime.store.store import SessionStore
 from power_loop.runtime.store.types import NoteRow
+
+NOTE_MAX_TTL_MINUTES = 30 * 24 * 60  # 30 days
+
+
+def _now_ms() -> int:
+    return int(time.time() * 1000)
+
+
+def _compute_expires_at(ttl_minutes: int | None, *, allow_zero_clear: bool = False) -> Any:
+    if ttl_minutes is None:
+        return SessionStore._NOTE_UNSET if allow_zero_clear else None
+    if isinstance(ttl_minutes, bool) or not isinstance(ttl_minutes, int):
+        raise ValueError("ttl_minutes must be an integer")
+    if ttl_minutes == 0:
+        if allow_zero_clear:
+            return None
+        raise ValueError("ttl_minutes must be >= 1 on add (use 0 on update to clear expiry)")
+    if ttl_minutes < 0 or ttl_minutes > NOTE_MAX_TTL_MINUTES:
+        raise ValueError(f"ttl_minutes must be between 1 and {NOTE_MAX_TTL_MINUTES}")
+    return _now_ms() + ttl_minutes * 60_000
 
 
 class NotesFullError(ValueError):
@@ -67,9 +88,11 @@ async def add_note_checked(
     content: str,
     *,
     pinned: bool = False,
+    key: str | None = None,
+    ttl_minutes: int | None = None,
     policy: NotesPolicy = DEFAULT_NOTES_POLICY,
 ) -> NoteRow:
-    """Policy-enforcing insert used by the unified ``note`` tool handler."""
+    """Policy-enforcing insert/upsert used by the unified ``note`` tool handler."""
     content = content.strip()
     if not content:
         raise ValueError("note content is empty")
@@ -78,9 +101,17 @@ async def add_note_checked(
             f"note too long ({len(content)} chars > {policy.max_note_chars}); "
             "keep notes short — store details in a file instead"
         )
-    if await store.count_notes(session_id) >= policy.max_notes:
+    norm_key = SessionStore._normalize_note_key(key) or None
+    expires_at = _compute_expires_at(ttl_minutes, allow_zero_clear=False)
+    existing_notes = await store.list_notes(session_id)
+    if norm_key is not None and any(n.key == norm_key for n in existing_notes):
+        # Updating an existing keyed note consumes 0 additional slots.
+        return await store.add_note(
+            session_id, content, pinned=pinned, key=norm_key, expires_at=expires_at
+        )
+    if len(existing_notes) >= policy.max_notes:
         if policy.eviction == "fifo":
-            for note in await store.list_notes(session_id):
+            for note in existing_notes:
                 if not note.pinned:
                     await store.delete_note(session_id, note.note_id)
                     break
@@ -94,7 +125,9 @@ async def add_note_checked(
                 f"notes are full ({policy.max_notes}); delete stale notes with "
                 "note(action=delete) or merge related ones with note(action=update) first"
             )
-    return await store.add_note(session_id, content, pinned=pinned)
+    return await store.add_note(
+        session_id, content, pinned=pinned, key=norm_key, expires_at=expires_at
+    )
 
 
 async def update_note_checked(
@@ -104,6 +137,8 @@ async def update_note_checked(
     *,
     content: str | None = None,
     pinned: bool | None = None,
+    key: str | None = None,
+    ttl_minutes: int | None = None,
     policy: NotesPolicy = DEFAULT_NOTES_POLICY,
 ) -> None:
     if content is not None:
@@ -114,9 +149,17 @@ async def update_note_checked(
             raise ValueError(
                 f"note too long ({len(content)} chars > {policy.max_note_chars})"
             )
-    if content is None and pinned is None:
-        raise ValueError("nothing to update — pass content and/or pinned")
-    if not await store.update_note(session_id, note_id, content=content, pinned=pinned):
+    if content is None and pinned is None and key is None and ttl_minutes is None:
+        raise ValueError("nothing to update — pass content, pinned, key, and/or ttl_minutes")
+    expires_at = _compute_expires_at(ttl_minutes, allow_zero_clear=True)
+    if not await store.update_note(
+        session_id,
+        note_id,
+        content=content,
+        pinned=pinned,
+        key=key,
+        expires_at=expires_at,
+    ):
         raise ValueError(f"note #{note_id} does not exist")
 
 
@@ -130,10 +173,19 @@ def render_notes(notes: list[NoteRow], *, policy: NotesPolicy = DEFAULT_NOTES_PO
         return ""
     pinned = [n for n in notes if n.pinned]
     unpinned = [n for n in notes if not n.pinned]
+    now = _now_ms()
 
     def line(n: NoteRow) -> str:
-        flag = " [pinned]" if n.pinned else ""
-        return f"#{n.note_id}{flag} {n.content}"
+        tags: list[str] = []
+        if n.pinned:
+            tags.append("[pinned]")
+        if n.key:
+            tags.append(f"[key={n.key}]")
+        if n.expires_at is not None:
+            rem_m = max(1, (n.expires_at - now + 59_999) // 60_000)
+            tags.append(f"[ttl={rem_m}m]")
+        prefix_tags = (" " + " ".join(tags)) if tags else ""
+        return f"#{n.note_id}{prefix_tags} {n.content}"
 
     budget = policy.inject_max_chars
     kept_unpinned: list[NoteRow] = []

@@ -1341,6 +1341,7 @@ class AgentPipeline:
             max_tokens=max_tokens,
             temperature=temperature,
             model=self.config.model,                 # per-loop model override (None = service default)
+            reason=self.config.reason,               # per-loop thinking/CoT toggle (None = service default)
             # Execution config stays frozen; providers receive ordinary JSON containers.
             response_format=plain(self.config.response_format),
         )

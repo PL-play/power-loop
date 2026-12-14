@@ -225,3 +225,130 @@ async def test_spawn_agent_and_workflow_runtime_deliver_fixed_prefix_to_llm(regi
         assert leaf_prompts[0].startswith("FIXED_WF_PREFIX\n\nCUSTOM_LEAF_ROLE")
     finally:
         await rt.aclose()
+
+
+@pytest.mark.asyncio
+async def test_workflow_yaml_leaf_system_prompt_prefix_override_and_suppression(registry_store) -> None:
+    from power_loop.workflow.yaml import WorkflowYamlError, compile_workflow_yaml
+
+    from ._workflow_fixture_203 import Model
+
+    yaml_text = """
+name: prefix-override-demo
+jobs:
+  inherit_leaf:
+    prompt: INHERIT_BODY
+  suppressed_snake:
+    system_prompt_prefix: ""
+    prompt: SUPPRESSED_SNAKE_BODY
+  suppressed_kebab:
+    system-prompt-prefix: "   "
+    prompt: SUPPRESSED_KEBAB_BODY
+  custom_leaf:
+    system_prompt_prefix: LIGHT_CUSTOM_PREFIX
+    prompt: CUSTOM_BODY
+"""
+    compiled = compile_workflow_yaml(yaml_text, load_file=lambda _p: None)
+    prepared = await prepare_workflow(
+        {"spec": compiled},
+        WorkflowToolPorts(leaf_system_prompt_prefix="HEAVY_WF_PREFIX"),
+    )
+    leaves = {}
+    def _collect(node):
+        if hasattr(node, "spec"):
+            leaves[node.id] = node.spec
+        for child in (getattr(node, "steps", None) or getattr(node, "branches", None) or ()):
+            _collect(child)
+    _collect(prepared.spec.root)
+    assert leaves["inherit_leaf"].system_prompt_prefix == "HEAVY_WF_PREFIX"
+    assert leaves["suppressed_snake"].system_prompt_prefix == ""
+    assert compose_system_prompt(leaves["suppressed_snake"].system_prompt, leaves["suppressed_snake"].system_prompt_prefix) == "SUPPRESSED_SNAKE_BODY"
+    assert leaves["suppressed_kebab"].system_prompt_prefix == ""
+    assert compose_system_prompt(leaves["suppressed_kebab"].system_prompt, leaves["suppressed_kebab"].system_prompt_prefix) == "SUPPRESSED_KEBAB_BODY"
+    assert leaves["custom_leaf"].system_prompt_prefix == "LIGHT_CUSTOM_PREFIX"
+    assert compose_system_prompt(leaves["custom_leaf"].system_prompt, leaves["custom_leaf"].system_prompt_prefix) == "LIGHT_CUSTOM_PREFIX\n\nCUSTOM_BODY"
+
+    with pytest.raises(WorkflowYamlError, match="必须是字符串"):
+        compile_workflow_yaml(
+            "name: bad\njobs:\n  j1:\n    system_prompt_prefix: 123\n    prompt: hi\n",
+            load_file=lambda _p: None,
+        )
+    with pytest.raises(WorkflowYamlError, match="取值冲突"):
+        compile_workflow_yaml(
+            'name: conflict\njobs:\n  j1:\n    system-prompt-prefix: "A"\n    system_prompt_prefix: "B"\n    prompt: hi\n',
+            load_file=lambda _p: None,
+        )
+
+    # End-to-end runtime delivery: suppressed leaf receives 0 HEAVY_WF_PREFIX at LLM boundary.
+    store, _ = registry_store
+    seen_system_prompts: list[str] = []
+
+    class RecordingLLM(Model):
+        def __init__(self) -> None:
+            self.launched = False
+
+        async def complete(self, req, **kwargs):
+            sys_msg = str(req.system_prompt or "")
+            seen_system_prompts.append(sys_msg)
+            if "PARENT_SYS_1410" in sys_msg and not self.launched:
+                self.launched = True
+                return LLMResponse(
+                    raw_text="",
+                    tool_calls=[
+                        {
+                            "id": "tc_wf_sup",
+                            "type": "function",
+                            "function": {
+                                "name": "workflow",
+                                "arguments": (
+                                    '{"action":"create","note":"suppress test","spec":{"name":"wf-sup","root":'
+                                    '{"type":"agent","id":"n1","spec":{"name":"leaf_sup","system_prompt":"LIGHT_LEAF_ONLY","system_prompt_prefix":""}}}}'
+                                ),
+                            },
+                        }
+                    ],
+                )
+            return LLMResponse(raw_text="DONE")
+
+    reg = ToolRegistry()
+    register_workflow_tool(
+        reg,
+        ports=WorkflowToolPorts(require_note=True, leaf_system_prompt_prefix="HEAVY_WF_PREFIX"),
+    )
+    llm = RecordingLLM()
+
+    async def _build(_desc, _ctx):
+        return ExecutionEnvironment(
+            llm=llm,
+            tool_registry=reg,
+            config=AgentLoopConfig(system_prompt="PARENT_SYS_1410", max_rounds=6),
+        )
+
+    factory = RegistryRuntimeFactory()
+    factory.register("test.prefix_sup@215", _build)
+    rt = Runtime(
+        store=store,
+        factory=factory,
+        node_id="prefix-node-1410",
+        capacity=4,
+        recovery_interval_s=None,
+        timers_enabled=False,
+    )
+    loop = StatefulAgentLoop(runtime=rt)
+    await rt.worker.start()
+    try:
+        actor = TrustedActor("t1", "u1", None)
+        desc = RuntimeDescriptor(2, "agent", "test.prefix_sup@215", None, "t@215", "h@215", "r@215", {}, {})
+        target = await loop.new_session(desc, actor=actor)
+        await loop.send(target, "go", message_id="m1", actor=actor, deadline_ms=now_ms() + 15000)
+        import asyncio
+        for _ in range(60):
+            if any("LIGHT_LEAF_ONLY" in s for s in seen_system_prompts):
+                break
+            await asyncio.sleep(0.05)
+        leaf_prompts = [s for s in seen_system_prompts if "LIGHT_LEAF_ONLY" in s]
+        assert leaf_prompts, f"suppressed workflow leaf did not execute; seen={seen_system_prompts}"
+        assert "HEAVY_WF_PREFIX" not in leaf_prompts[0]
+        assert leaf_prompts[0].startswith("LIGHT_LEAF_ONLY")
+    finally:
+        await rt.aclose()

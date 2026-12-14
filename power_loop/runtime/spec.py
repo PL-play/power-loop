@@ -91,6 +91,8 @@ class AgentSpec:
     max_tokens: int | None = None
     temperature: float = 0.0
     model: str | None = None      # per-subagent model override (None = inherit the service default)
+    # Optional thinking/CoT override for this child (True=enable, False=disable, None=inherit parent).
+    reason: bool | None = None
     # {name, schema, strict?}; enforces structured output. strict defaults to True — a schema that
     # doesn't follow strict-mode rules (all keys required, no extra keys) opts out with strict: false.
     output_schema: dict[str, Any] | None = None
@@ -121,6 +123,8 @@ class AgentSpec:
             SubagentLifecycle(self.lifecycle)
         except ValueError as exc:
             raise AgentSpecError(f"unknown lifecycle: {self.lifecycle}") from exc
+        if self.reason is not None and not isinstance(self.reason, bool):
+            raise AgentSpecError("AgentSpec.reason must be a boolean or None")
         if self.output_schema is not None and not isinstance(self.output_schema, dict):
             raise AgentSpecError("AgentSpec.output_schema must be an object or None")
         if self.output_schema is not None and not isinstance(
@@ -140,10 +144,23 @@ class AgentSpec:
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> AgentSpec:
         allowed = {f.name for f in fields(cls)}
-        unknown = set(data) - allowed
+        known = allowed | {"thinking"}
+        unknown = set(data) - known
         if unknown:
             raise AgentSpecError(f"unknown AgentSpec field(s): {sorted(unknown)}")
-        return cls(**{k: v for k, v in data.items() if k in allowed})
+        payload = {k: v for k, v in data.items() if k in allowed}
+        if "thinking" in data:
+            thinking_val = data["thinking"]
+            if thinking_val is not None and not isinstance(thinking_val, bool):
+                raise AgentSpecError("AgentSpec.thinking must be a boolean or None")
+            if "reason" in data and data["reason"] is not None:
+                if not isinstance(data["reason"], bool):
+                    raise AgentSpecError("AgentSpec.reason must be a boolean or None")
+                if thinking_val is not None and thinking_val != data["reason"]:
+                    raise AgentSpecError("AgentSpec.thinking and AgentSpec.reason conflict")
+            elif thinking_val is not None:
+                payload["reason"] = thinking_val
+        return cls(**payload)
 
     @classmethod
     def from_json(cls, payload: str | dict[str, Any]) -> AgentSpec:
@@ -278,6 +295,7 @@ def _child_config(spec: AgentSpec, parent_loop: Any) -> AgentLoopConfig:
             getattr(parent_config, "max_tokens", 0) or 4000),
         temperature=float(spec.temperature),
         model=spec.model or getattr(parent_config, "model", None),
+        reason=spec.reason if spec.reason is not None else getattr(parent_config, "reason", None),
         response_format=response_format,
         retry_policy=getattr(parent_config, "retry_policy", None),
         tool_context=context_policy,

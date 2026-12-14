@@ -193,7 +193,9 @@ class CompactionRow:
 @dataclass
 class NoteRow:
     """One agent-authored note. ``note_id`` is a short per-session integer so
-    the model can reference notes naturally ("update note 3")."""
+    the model can reference notes naturally ("update note 3"); optional ``key``
+    enables semantic in-place upsert, and optional ``expires_at`` (epoch ms)
+    enables automatic TTL expiry."""
 
     session_id: str
     note_id: int
@@ -201,6 +203,8 @@ class NoteRow:
     pinned: bool
     created_at: int
     updated_at: int
+    key: str | None = None
+    expires_at: int | None = None
 
 
 @dataclass

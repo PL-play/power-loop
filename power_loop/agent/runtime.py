@@ -104,7 +104,8 @@ class Runtime:
                  wake_transport=None, fuse_local_send=True,
                  namespace="power-loop", capacity=8, session_lease_ttl_s=90.0,
                  recovery_interval_s=30.0, claim_limit=100, shared_execution=False, host_context_fields=None, hooks=None, hook_timeout_s=1.0,
-                 timer_backend=None, timer_driver=None, timers_enabled=True, required_profiles=()):
+                 timer_backend=None, timer_driver=None, timers_enabled=True, required_profiles=(),
+                 definition_lookup=None):
         from .runtime_worker import RuntimeWorker
         if store.store_id is None:
             raise RuntimeRequestError("invalid_options", "current task store required")
@@ -118,6 +119,7 @@ class Runtime:
         if recovery_interval_s is not None and recovery_interval_s <= 0:
             raise ValueError("recovery_interval_s must be positive or None")
         self.store, self.factory = store, factory
+        self.definition_lookup = definition_lookup
         self.shared_execution = shared_execution
         self.fuse_local_send = bool(fuse_local_send)
         self.wake_transport = wake_transport

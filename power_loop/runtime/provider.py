@@ -64,6 +64,7 @@ class LLMProviderConfig:
     # declaration applies to THIS model only (a request naming another model gets none).
     capabilities: dict[str, Any] = field(default_factory=dict)
     response_extraction: dict[str, Any] = field(default_factory=dict)
+    reason: bool | None = None
 
     def __post_init__(self) -> None:
         # Fail fast at config build time, not on the first complete() call.
@@ -171,6 +172,7 @@ class LLMProviderConfig:
             capabilities=dict(self.capabilities),
             request_extra=dict(self.extra.get("request_extra") or {}),
             response_extraction=dict(self.response_extraction),
+            reason=self.reason,
         )
 
     def to_anthropic(self) -> AnthropicChatConfig:
@@ -185,6 +187,7 @@ class LLMProviderConfig:
             max_retries=self.max_retries,
             capabilities=dict(self.capabilities),
             response_extraction=dict(self.response_extraction),
+            reason=self.reason,
         )
 
 

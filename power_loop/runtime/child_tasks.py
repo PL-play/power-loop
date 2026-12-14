@@ -176,14 +176,24 @@ def _child_metadata(cfg: Mapping[str, Any]) -> tuple[str | None, str | None, int
 
 async def create(
     loop,
-    spec,
-    task,
+    spec=None,
+    task="",
     *,
     on_created=None,
     max_active_children: int | None = None,
+    definition: str | None = None,
+    definition_lookup=None,
+    definition_overrides: Mapping[str, Any] | None = None,
+    base_descriptor=None,
 ):
     from power_loop.core.agent_context import get_effective_tools
 
+    from .definition_lookup import (
+        DefinitionLookupContext,
+        invoke_definition_lookup,
+        merge_resolved_definition,
+        resolve_definition_lookup,
+    )
     from .execution_roles import (
         agent_depth_from_facts,
         max_agent_depth_from_config,
@@ -230,6 +240,32 @@ async def create(
                 "wait for a child to finish or close one via spawn_agent(action='close')",
             )
 
+    clean_def = definition.strip() if isinstance(definition, str) and definition.strip() else None
+    if clean_def is not None:
+        lookup = resolve_definition_lookup(loop, definition_lookup)
+        resolved = await invoke_definition_lookup(
+            lookup,
+            DefinitionLookupContext(
+                definition=clean_def,
+                loop=loop,
+                parent_descriptor=parent_descriptor,
+                parent_session_id=parent.session_id,
+                child_agent_depth=child_agent_depth,
+                max_agent_depth=max_agent_depth,
+            ),
+        )
+        if spec is None:
+            spec = merge_resolved_definition(
+                resolved,
+                definition_name=clean_def,
+                **(dict(definition_overrides) if definition_overrides else {}),
+            )
+        if base_descriptor is None and resolved.descriptor is not None:
+            base_descriptor = resolved.descriptor
+
+    if spec is None:
+        raise RuntimeRequestError("invalid_options", "AgentSpec or definition is required")
+
     names = list(loop.tool_registry.names()) if loop.tool_registry else []
     effective = get_effective_tools()
     allowed = [name for name in names if effective is None or name in effective]
@@ -249,19 +285,48 @@ async def create(
         max_agent_depth=max_agent_depth,
     )
     config = _child_config(spec, loop)
-    options = RequestOptions(tools=allowed, **{name: getattr(config, name) for name in (
-        "model", "temperature", "max_tokens", "max_rounds", "max_tokens_per_run",
-        "system_prompt", "response_format")})
+    if base_descriptor is not None:
+        if getattr(base_descriptor, "kind", None) != "agent":
+            raise RuntimeRequestError(
+                "invalid_options",
+                "resolved definition descriptor must have kind='agent'",
+            )
+        template_descriptor = base_descriptor
+        template_cfg = plain(base_descriptor.config)
+        opt_fields = {
+            "model": spec.model if spec.model is not None else template_cfg.get("model"),
+            "temperature": config.temperature,
+            "max_tokens": spec.max_tokens if spec.max_tokens is not None else template_cfg.get("max_tokens"),
+            "max_rounds": config.max_rounds,
+            "max_tokens_per_run": config.max_tokens_per_run,
+            "system_prompt": config.system_prompt,
+            "response_format": config.response_format,
+            "reason": spec.reason,
+        }
+    else:
+        template_descriptor = parent_descriptor
+        template_cfg = parent_cfg
+        opt_fields = {
+            name: getattr(config, name)
+            for name in (
+                "model", "temperature", "max_tokens", "max_rounds", "max_tokens_per_run",
+                "system_prompt", "response_format", "reason",
+            )
+        }
+    options = RequestOptions(tools=allowed, **opt_fields)
     child_config = {
-        **parent_cfg,
+        **template_cfg,
         "agent_depth": child_agent_depth,
         "max_agent_depth": max_agent_depth,
         "child_spec": asdict(spec),
         "child_options": plain(options),
     }
-    if eff_max_children is not None:
+    if base_descriptor is not None:
+        if "max_active_children" not in template_cfg and eff_max_children is not None:
+            child_config["max_active_children"] = eff_max_children
+    elif eff_max_children is not None:
         child_config["max_active_children"] = eff_max_children
-    descriptor = replace(parent_descriptor, config=child_config)
+    descriptor = replace(template_descriptor, config=child_config)
     target, start, receipt = await loop._runtime_worker.inputs.create_child(
         descriptor,
         parent=parent,

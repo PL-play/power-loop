@@ -15,7 +15,7 @@ Stability tiers
 无版本承诺，可随时变更或删除。
 """
 
-__version__ = "14.7.1"
+__version__ = "14.11.1"
 
 # Public LLM contract (SDK-free) re-exported so callers (e.g. writing llm.* hooks or
 # a custom LLMService) don't reach into the internal vendored transport package (H3.4).
@@ -231,6 +231,12 @@ from power_loop.runtime.blackboard import (
 )
 from power_loop.runtime.budget import estimate_text_tokens, estimate_tokens, trim_history
 from power_loop.runtime.cancellation import CancellationLike, CancellationToken
+from power_loop.runtime.definition_lookup import (
+    DefinitionLookup,
+    DefinitionLookupContext,
+    ResolvedAgentDefinition,
+    merge_resolved_definition,
+)
 from power_loop.runtime.env import RuntimeEnv, RuntimeEnvError, runtime_env_context
 from power_loop.runtime.exec_backend import (
     DEFAULT_SHELL_BACKEND,
@@ -606,6 +612,10 @@ __all__ = [
 	"register_skill_tools",
 	"AgentSpec",
 	"AgentSpecError",
+	"DefinitionLookup",
+	"DefinitionLookupContext",
+	"ResolvedAgentDefinition",
+	"merge_resolved_definition",
 	"compose_system_prompt",
 	"run_agent_spec",
 ]

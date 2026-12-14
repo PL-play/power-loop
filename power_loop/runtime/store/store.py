@@ -2286,44 +2286,147 @@ class SessionStore:
                 where, tuple(params), batch_limit(limit),
             )
 
-    async def add_note(self, session_id,content, *, pinned=False):
+    @staticmethod
+    def _normalize_note_key(key: str | None) -> str | None:
+        if key is None:
+            return None
+        if not isinstance(key, str):
+            raise ValueError("note key must be a string")
+        cleaned = key.strip()
+        if not cleaned:
+            return ""
+        if len(cleaned) > 64 or any(c in cleaned for c in ("\n", "\r", "\x00")):
+            raise ValueError("note key must be <= 64 single-line characters")
+        return cleaned
+
+    _NOTE_UNSET = object()
+
+    async def add_note(self, session_id, content, *, pinned=False, key=None, expires_at=None):
+        norm_key = self._normalize_note_key(key) or None
         async with self._db.transaction() as tx:
-            await self._db.dialect.lock_state(tx,self.t.sessions,session_id)
-            row = await tx.fetchone(f"SELECT COALESCE(MAX({self._json_field('note_id',number=True)}),0)+1 AS id "
-                f"FROM {self.t.session_runtime_state} WHERE session_id=? AND state_key LIKE 'note:%'", (session_id,))
-            now, nid = _now_ms(), int(row['id'])
-            value = dict(session_id=session_id,note_id=nid,content=content,pinned=bool(pinned),created_at=now,updated_at=now)
-            await self._put_aux(tx,session_id,f'note:{nid}',value)
+            await self._db.dialect.lock_state(tx, self.t.sessions, session_id)
+            now = _now_ms()
+            rows = await tx.fetchall(
+                f"SELECT state_key, value_json FROM {self.t.session_runtime_state} "
+                "WHERE session_id=? AND state_key LIKE 'note:%'",
+                (session_id,),
+            )
+            active_rows: list[tuple[str, dict[str, Any]]] = []
+            for r in rows:
+                val = _loads(r["value_json"])
+                exp = val.get("expires_at")
+                if exp is not None and int(exp) <= now:
+                    await tx.execute(
+                        f"DELETE FROM {self.t.session_runtime_state} WHERE session_id=? AND state_key=?",
+                        (session_id, r["state_key"]),
+                    )
+                    continue
+                active_rows.append((str(r["state_key"]), val))
+            if norm_key is not None:
+                for sk, val in active_rows:
+                    if val.get("key") == norm_key:
+                        val["content"] = content
+                        val["pinned"] = bool(pinned)
+                        val["key"] = norm_key
+                        val["expires_at"] = expires_at
+                        val["updated_at"] = now
+                        await self._put_aux(tx, session_id, sk, val)
+                        return NoteRow(**val)
+            nid = max((int(v["note_id"]) for _, v in active_rows), default=0) + 1
+            value = dict(
+                session_id=session_id,
+                note_id=nid,
+                content=content,
+                pinned=bool(pinned),
+                created_at=now,
+                updated_at=now,
+                key=norm_key,
+                expires_at=expires_at,
+            )
+            await self._put_aux(tx, session_id, f"note:{nid}", value)
         return NoteRow(**value)
 
-    async def update_note(self,session_id,note_id, *, content=None,pinned=None):
+    async def update_note(self, session_id, note_id, *, content=None, pinned=None, key=None, expires_at=_NOTE_UNSET):
+        norm_key = self._normalize_note_key(key)
         async with self._db.transaction() as tx:
-            await self._db.dialect.lock_state(tx,self.t.sessions,session_id)
-            key = f'note:{int(note_id)}'
-            row = await tx.fetchone(f'SELECT value_json FROM {self.t.session_runtime_state} WHERE session_id=? AND state_key=?',(session_id,key))
+            await self._db.dialect.lock_state(tx, self.t.sessions, session_id)
+            skey = f"note:{int(note_id)}"
+            row = await tx.fetchone(
+                f"SELECT value_json FROM {self.t.session_runtime_state} WHERE session_id=? AND state_key=?",
+                (session_id, skey),
+            )
             if row is None:
                 return False
-            value = _loads(row['value_json'])
+            value = _loads(row["value_json"])
+            if norm_key is not None:
+                if norm_key:
+                    others = await tx.fetchall(
+                        f"SELECT state_key, value_json FROM {self.t.session_runtime_state} "
+                        "WHERE session_id=? AND state_key LIKE 'note:%' AND state_key<>?",
+                        (session_id, skey),
+                    )
+                    now_chk = _now_ms()
+                    for o in others:
+                        ov = _loads(o["value_json"])
+                        oexp = ov.get("expires_at")
+                        if oexp is not None and int(oexp) <= now_chk:
+                            continue
+                        if ov.get("key") == norm_key:
+                            raise ValueError(f"note key '{norm_key}' already belongs to note #{ov['note_id']}")
+                    value["key"] = norm_key
+                else:
+                    value["key"] = None
             if content is not None:
-                value['content'] = content
+                value["content"] = content
             if pinned is not None:
-                value['pinned'] = bool(pinned)
-            value['updated_at'] = _now_ms()
-            await self._put_aux(tx,session_id,key,value)
+                value["pinned"] = bool(pinned)
+            if expires_at is not self._NOTE_UNSET:
+                value["expires_at"] = expires_at
+            value["updated_at"] = _now_ms()
+            await self._put_aux(tx, session_id, skey, value)
         return True
 
-    async def delete_note(self,session_id,note_id):
-        return bool(await self._db.execute(f'DELETE FROM {self.t.session_runtime_state} WHERE session_id=? AND state_key=?',
-            (session_id,f'note:{int(note_id)}')))
+    async def delete_note(self, session_id, note_id):
+        return bool(
+            await self._db.execute(
+                f"DELETE FROM {self.t.session_runtime_state} WHERE session_id=? AND state_key=?",
+                (session_id, f"note:{int(note_id)}"),
+            )
+        )
 
-    async def list_notes(self,session_id):
-        rows = await self._db.fetchall(f"SELECT value_json FROM {self.t.session_runtime_state} "
-            f"WHERE session_id=? AND state_key LIKE 'note:%' ORDER BY {self._json_field('note_id',number=True)}",(session_id,))
-        return [NoteRow(**_loads(row['value_json'])) for row in rows]
+    async def delete_note_by_key(self, session_id, key: str) -> NoteRow | None:
+        norm = self._normalize_note_key(key) or None
+        if not norm:
+            return None
+        for note in await self.list_notes(session_id):
+            if note.key == norm:
+                await self.delete_note(session_id, note.note_id)
+                return note
+        return None
 
-    async def count_notes(self,session_id):
-        return int((await self._db.fetchone(f"SELECT COUNT(*) AS n FROM {self.t.session_runtime_state} "
-            "WHERE session_id=? AND state_key LIKE 'note:%'",(session_id,)))['n'])
+    async def list_notes(self, session_id, *, include_expired: bool = False):
+        rows = await self._db.fetchall(
+            f"SELECT value_json FROM {self.t.session_runtime_state} "
+            f"WHERE session_id=? AND state_key LIKE 'note:%' ORDER BY {self._json_field('note_id', number=True)}",
+            (session_id,),
+        )
+        parsed = [NoteRow(**_loads(row["value_json"])) for row in rows]
+        if include_expired:
+            return parsed
+        now = _now_ms()
+        active: list[NoteRow] = []
+        expired_ids: list[int] = []
+        for note in parsed:
+            if note.expires_at is not None and note.expires_at <= now:
+                expired_ids.append(note.note_id)
+            else:
+                active.append(note)
+        for nid in expired_ids:
+            await self.delete_note(session_id, nid)
+        return active
+
+    async def count_notes(self, session_id):
+        return len(await self.list_notes(session_id))
 
     # ── usage ─────────────────────────────────────────────────────────────
     async def list_usage_rounds(self, session_id: str, *, transaction: Transaction | None = None) -> list[Row]:

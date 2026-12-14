@@ -2005,7 +2005,7 @@ class RuntimeWorker:
         overrides = {}
         option_values = descriptor.config.get("child_options", descriptor.config)
         for field_name in ("model", "temperature", "max_tokens", "max_rounds", "max_tokens_per_run",
-                           "system_prompt", "response_format"):
+                           "system_prompt", "response_format", "reason"):
             value = option_values.get(field_name)
             if value is not None:
                 overrides[field_name] = value

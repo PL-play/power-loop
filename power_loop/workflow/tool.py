@@ -37,6 +37,7 @@ _AGENT_SPEC_FIELD_DOCS: dict[str, str] = {
     "max_tokens": "optional per-reply token cap (default 4000)",
     "temperature": "optional sampling temperature (default 0)",
     "model": "optional model override (omit to use the service default)",
+    "reason": "optional boolean thinking/CoT toggle (true/false; omit to inherit default)",
     "output_schema": (
         "optional {\"name\", \"schema\"(JSON Schema), \"strict\"?(default true)} — forces the leaf to emit "
         "validated JSON that downstream items_from / branch.on / .key references can read"
@@ -46,7 +47,7 @@ _AGENT_SPEC_FIELD_DOCS: dict[str, str] = {
     "independent_tools": "managed by the host — do not set",
     "skills": "optional list of skill names authorized for this leaf (managed by host/charter)",
     "note": "optional concise memo describing the delegated work",
-    "system_prompt_prefix": "managed by the host — fixed prefix prepended ahead of system_prompt",
+    "system_prompt_prefix": 'optional override for host default prefix (omit to inherit; "" to omit prefix for lightweight leaves)',
 }
 
 
