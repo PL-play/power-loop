@@ -321,9 +321,15 @@ class RuntimeWorker:
         # Local health: definitions this node cannot build. Never persisted as a task
         # registry; an incapable node simply leaves the session for a capable one.
         self.capability_missing = set()
+        # Local per-session exponential backoff after factory.build() failures:
+        # sid -> (consecutive_attempts, retry_after_mono, descriptor_signature).
+        # Prevents a single node (or fully rolled-forward cluster) from spinning on
+        # release_claim() every periodic tick while preserving multi-node handoff.
+        self._build_backoff: dict[str, tuple[int, float, tuple]] = {}
         self.shutdown_result = ShutdownResult(True)
 
     _MAX_CAPABILITY_MISSING = 256
+    _MAX_BUILD_BACKOFF = 512
 
     def _note_capability_missing(self, ref) -> None:
         if ref in self.capability_missing:
@@ -331,6 +337,38 @@ class RuntimeWorker:
         if len(self.capability_missing) >= self._MAX_CAPABILITY_MISSING:
             self.capability_missing.pop()
         self.capability_missing.add(ref)
+
+    @staticmethod
+    def _descriptor_build_key(descriptor) -> tuple:
+        cfg = descriptor.config if isinstance(descriptor.config, dict) else {}
+        return (
+            descriptor.kind,
+            descriptor.definition_ref,
+            descriptor.model_profile_ref,
+            descriptor.tool_profile_ref,
+            descriptor.hook_profile_ref,
+            descriptor.resource_profile_ref,
+            cfg.get("configuration_version"),
+        )
+
+    def _build_backoff_active(self, sid: str) -> bool:
+        entry = self._build_backoff.get(sid)
+        return entry is not None and time.monotonic() < entry[1]
+
+    def _note_build_failure(self, sid: str, descriptor) -> int:
+        key = self._descriptor_build_key(descriptor)
+        prev = self._build_backoff.get(sid)
+        attempts = (prev[0] + 1) if (prev is not None and prev[2] == key) else 1
+        base = self.runtime.build_failure_backoff_s
+        cap = self.runtime.build_failure_max_backoff_s
+        delay = min(cap, base * (2 ** min(attempts - 1, 16))) if base > 0 else 0.0
+        if sid not in self._build_backoff and len(self._build_backoff) >= self._MAX_BUILD_BACKOFF:
+            self._build_backoff.pop(next(iter(self._build_backoff)))
+        self._build_backoff[sid] = (attempts, time.monotonic() + delay, key)
+        return attempts
+
+    def _clear_build_backoff(self, sid: str) -> None:
+        self._build_backoff.pop(sid, None)
 
     # ── lifecycle ─────────────────────────────────────────────────────────────
 
@@ -782,6 +820,8 @@ class RuntimeWorker:
     ):
         if self._closing:
             return
+        if cancelled:
+            self._clear_build_backoff(sid)
         if sid in self._active:
             ctx = self._active[sid]
             if ctx is None and not cancelled and sid in self._fusing:
@@ -959,6 +999,8 @@ class RuntimeWorker:
         queued = [sid for sid, _ in queued_entries]
         expired_rows = await self.inputs.discover_expired_leases(limit=limit)
         for sid, session_kind in queued_entries:
+            if self._build_backoff_active(sid):
+                continue
             self._activate(sid, is_driver=(session_kind == "workflow_driver"))
         if len(queued_entries) < limit:
             self._queued_cursor = None
@@ -1118,6 +1160,8 @@ class RuntimeWorker:
             _with_kind=True,
         )
         for ref, session_kind, _cursor in page:
+            if self._build_backoff_active(ref.session_id):
+                continue
             self._activate(ref.session_id, is_driver=(session_kind == "workflow_driver"))
         if len(page) < self.runtime.claim_limit:
             self._recover_cursor = None
@@ -1643,9 +1687,34 @@ class RuntimeWorker:
                     env = await r.factory.build(descriptor, ctx.snapshot())
                 except Exception as exc:
                     code = exc.code if isinstance(exc, RuntimeRequestError) else "resource_unavailable"
-                    self.last_error = {"code": code, "message": str(exc)[:500],
+                    msg = str(exc)[:500]
+                    self.last_error = {"code": code, "message": msg,
                                        "definition_ref": descriptor.definition_ref}
                     self._note_capability_missing(descriptor.definition_ref)
+                    attempts = self._note_build_failure(sid, descriptor)
+                    max_attempts = r.build_failure_max_attempts
+                    if max_attempts is not None and attempts >= max_attempts:
+                        self._clear_build_backoff(sid)
+                        log.warning(
+                            "session %s failed factory.build %d/%d times (%s: %s); terminalizing batch",
+                            sid, attempts, max_attempts, code, msg,
+                        )
+                        ctx.finalizing = True
+                        try:
+                            final_batch = await self.inputs.final(
+                                batch,
+                                status="failed",
+                                final_text="",
+                                error=msg or code,
+                                error_code=code,
+                                _on_committed=_mark_finalized,
+                            )
+                        finally:
+                            if not ctx.finalized:
+                                ctx.finalizing = False
+                        await self._notify_results(final_batch)
+                        batch = None
+                        return
                     ctx.finalizing = True
                     try:
                         await self.inputs.release_claim(batch, _on_committed=_mark_finalized)
@@ -1654,6 +1723,7 @@ class RuntimeWorker:
                             ctx.finalizing = False
                     batch = None
                     return
+                self._clear_build_backoff(sid)
                 # The worker runs each session in a fresh context; honor the factory's
                 # runtime_env (workspace/home/sandbox) so file-backed tools such as
                 # workflow logs/export resolve paths inside this session's execution.
