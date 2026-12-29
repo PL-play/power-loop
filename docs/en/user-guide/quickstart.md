@@ -1,0 +1,27 @@
+# Quickstart
+
+SDK 12.0.0 · schema 17 · protocol 43 · descriptor schema 2.
+
+[Runtime contract](../../runtime-12.md) · [API](../api/index.md)
+
+Start a Store, register a factory, then start Runtime.worker before submitting input. The factory resolves the model, tools, hooks and resources on the execution node. The descriptor stores versioned references and serializable configuration; it does not serialize live Python objects or secrets.
+
+The standalone example below uses a fixed model and SQLite. No provider credentials, Redis or broker are needed. For a real provider, replace FixedModel in build_demo. Runtime.aclose owns shutdown. Reuse the TargetRef across turns and choose a new message_id for each new user input; retry the original input with its original ID.
+
+RuntimeClient.send returns Receipt when accepted. RuntimeClient.wait returns the persisted Result. StatefulAgentLoop(runtime=runtime) is a convenience facade that submits and waits. Cancellation of a waiter does not cancel the task.
+
+## Runnable examples
+
+Run from the SDK checkout with its installed environment. These complete programs include resource cleanup; numbered examples share examples/_runtime.py. Host-dependent examples state their required services. For a standalone composition without that helper, use runtime_single_process.py.
+
+| Example | Behavior |
+|---|---|
+| [runtime_single_process.py](../../../examples/runtime_single_process.py) | Complete local composition |
+| [01_multi_turn_chat.py](../../../examples/01_multi_turn_chat.py) | Multi-turn history |
+| [02_tool_calling.py](../../../examples/02_tool_calling.py) | Tool calls |
+| [08_streaming.py](../../../examples/08_streaming.py) | Streaming output |
+| [19_full_chatbot.py](../../../examples/19_full_chatbot.py) | Combined chatbot |
+
+```bash
+.venv/bin/python examples/runtime_single_process.py
+```
