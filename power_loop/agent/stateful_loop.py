@@ -1021,29 +1021,286 @@ def _as_tool_result_text(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False)
 
 
-class StatefulAgentLoop:
-    """A client facade. Execution and resource lifetime belong to RuntimeWorker.
+_UNSET = object()
 
-    Construct a Runtime with a registered factory, start its worker, and pass
-    that runtime here. Every operation keeps the caller's stable request ID and
-    authenticated identity. Closing this facade only closes its own client.
+
+class _StatefulLoopOpener:
+    """Awaitable + async context manager returned by :meth:`StatefulAgentLoop.open`.
+
+    Supports both::
+
+        async with StatefulAgentLoop.open("sqlite:///./agent.db", llm=llm) as agent:
+            turn = await agent.send("Hello")
+
+    and::
+
+        agent = await StatefulAgentLoop.open("sqlite:///./agent.db", llm=llm)
+        try:
+            turn = await agent.send("Hello")
+        finally:
+            await agent.aclose()
     """
 
-    def __init__(self, *, runtime):
+    def __init__(self, coro: Any) -> None:
+        self._coro = coro
+        self._loop: StatefulAgentLoop | None = None
+
+    def __await__(self) -> Any:
+        return self._coro.__await__()
+
+    async def __aenter__(self) -> StatefulAgentLoop:
+        self._loop = await self._coro
+        return self._loop
+
+    async def __aexit__(self, *exc: Any) -> None:
+        if self._loop is not None:
+            await self._loop.aclose()
+
+
+class StatefulAgentLoop:
+    """High-level durable agent facade over :class:`Runtime`.
+
+    Two ways to construct:
+
+    1. **Single-process quickstart** (:meth:`open`) — opens SQLite/PostgreSQL/MySQL,
+       starts a local worker, and defaults descriptor/actor/message IDs::
+
+           async with StatefulAgentLoop.open(
+               "sqlite:///./agent.db",
+               llm=create_llm_service_from_env(),
+               system_prompt="You are a concise, durable coding agent.",
+           ) as agent:
+               turn1 = await agent.send("List the files in this workspace.")
+               turn2 = await agent.send("Summarize README.md.", session_id=turn1.session_id)
+
+    2. **Explicit Runtime** (``StatefulAgentLoop(runtime=runtime)``) — binds to an
+       already-configured :class:`Runtime` for multi-worker / multi-tenant hosts.
+       Closing this facade only closes its own client.
+    """
+
+    def __init__(
+        self,
+        *,
+        runtime: Any,
+        _owns_runtime: bool = False,
+        _owns_store: bool = False,
+        _owns_llm: LLMService | None = None,
+        _default_actor: Any = None,
+        _default_descriptor: Any = None,
+    ) -> None:
         self.runtime = runtime
         self.store = runtime.store
         self.client = runtime.client
+        self._owns_runtime = _owns_runtime
+        self._owns_store = _owns_store
+        self._owns_llm = _owns_llm
+        self._default_actor = _default_actor
+        self._default_descriptor = _default_descriptor
 
-    async def new_session(self, descriptor, *, actor):
-        return await self.runtime.open_session(descriptor, actor=actor)
+    @classmethod
+    def open(
+        cls,
+        dsn: str = ":memory:",
+        *,
+        llm: LLMService | None = None,
+        store: SessionStore | None = None,
+        table_prefix: str = DEFAULT_TABLE_PREFIX,
+        tool_registry: ToolRegistry | None = None,
+        config: AgentLoopConfig | None = None,
+        system_prompt: str | None = None,
+        hooks: AgentHooks | None = None,
+        event_bus: AgentEventBus | None = None,
+        definition_ref: str = "assistant/default@215",
+        tenant_id: str = "default",
+        principal_id: str = "local",
+        node_id: str = "local-node",
+        timers_enabled: bool = True,
+        runtime_config: Mapping[str, Any] | None = None,
+        **runtime_kwargs: Any,
+    ) -> _StatefulLoopOpener:
+        """Open a self-contained durable :class:`StatefulAgentLoop` in one call.
+
+        Can be used either with ``await StatefulAgentLoop.open(...)`` or directly as
+        ``async with StatefulAgentLoop.open(...) as agent:``.
+        """
+        async def _open() -> StatefulAgentLoop:
+            if store is not None and dsn != ":memory:":
+                raise ValueError("pass EITHER store= OR dsn= — not both")
+
+            from power_loop.agent.runtime import ExecutionEnvironment, RegistryRuntimeFactory, Runtime
+            from power_loop.agent.runtime_types import RuntimeDescriptor, TrustedActor
+            from power_loop.runtime.store.factory import open_store
+
+            owns_llm: LLMService | None = None
+            effective_llm = llm
+            if effective_llm is None:
+                from power_loop import create_llm_service_from_env
+
+                effective_llm = create_llm_service_from_env()
+                owns_llm = effective_llm
+
+            if config is None:
+                effective_config = (
+                    AgentLoopConfig(system_prompt=system_prompt)
+                    if system_prompt is not None
+                    else AgentLoopConfig()
+                )
+            elif system_prompt is not None:
+                effective_config = replace(config, system_prompt=system_prompt)
+            else:
+                effective_config = config
+
+            owns_store = store is None
+            opened_store = (
+                store
+                if store is not None
+                else await open_store(dsn, table_prefix=table_prefix)
+            )
+            runtime: Any = None
+            try:
+                async def _build_env(_desc: Any, _ctx: Any) -> ExecutionEnvironment:
+                    return ExecutionEnvironment(
+                        llm=effective_llm,
+                        tool_registry=tool_registry,
+                        config=effective_config,
+                        hooks=hooks,
+                        event_bus=event_bus,
+                    )
+
+                factory = RegistryRuntimeFactory()
+                factory.register(definition_ref, _build_env)
+                runtime = Runtime(
+                    store=opened_store,
+                    factory=factory,
+                    node_id=node_id,
+                    timers_enabled=timers_enabled,
+                    **runtime_kwargs,
+                )
+                await runtime.worker.start()
+            except BaseException:
+                if runtime is not None:
+                    await runtime.worker.shutdown(timeout_s=5.0, cancel_running=True)
+                    await runtime.client.aclose()
+                    await runtime.transport.aclose()
+                    if runtime.wake_transport is not None:
+                        await runtime.wake_transport.aclose()
+                if owns_store:
+                    await opened_store.close()
+                if owns_llm is not None:
+                    await owns_llm.close()
+                raise
+
+            default_actor = TrustedActor(
+                tenant_id=tenant_id,
+                principal_id=principal_id,
+                session_id=None,
+            )
+            default_descriptor = RuntimeDescriptor(
+                schema_version=2,
+                kind="agent",
+                definition_ref=definition_ref,
+                model_profile_ref=None,
+                tool_profile_ref="tools/default@215",
+                hook_profile_ref="hooks/default@215",
+                resource_profile_ref="resources/default@215",
+                config=dict(runtime_config or {}),
+                host_context={},
+            )
+            return cls(
+                runtime=runtime,
+                _owns_runtime=True,
+                _owns_store=owns_store,
+                _owns_llm=owns_llm,
+                _default_actor=default_actor,
+                _default_descriptor=default_descriptor,
+            )
+
+        return _StatefulLoopOpener(_open())
+
+    def _resolve_actor(self, actor: Any) -> Any:
+        effective = actor if actor is not None else self._default_actor
+        if effective is None:
+            raise TypeError("actor is required when StatefulAgentLoop is constructed with runtime=")
+        return effective
+
+    def _resolve_target(self, target_or_session_id: Any) -> Any:
+        if isinstance(target_or_session_id, str):
+            from power_loop.agent.runtime_types import TargetRef
+
+            return TargetRef(store_id=self.store.store_id, session_id=target_or_session_id)
+        return target_or_session_id
+
+    async def new_session(
+        self,
+        descriptor: Any = None,
+        *,
+        actor: Any = None,
+        session_id: str | None = None,
+    ) -> Any:
+        effective_descriptor = descriptor if descriptor is not None else self._default_descriptor
+        if effective_descriptor is None:
+            raise TypeError("descriptor is required when StatefulAgentLoop is constructed with runtime=")
+        effective_actor = self._resolve_actor(actor)
+        if session_id is not None:
+            return await self.client.create_session(
+                effective_descriptor,
+                actor=effective_actor,
+                options={"session_id": session_id},
+            )
+        return await self.runtime.open_session(
+            effective_descriptor,
+            actor=effective_actor,
+        )
 
     async def send(
-        self, target, body, *, message_id, actor, priority="normal", deadline_ms=None,
-        wake=True, kind="user", reply_route=None,
-    ):
-        """Accept once, then wait through the subscription opened before submission."""
+        self,
+        target: Any,
+        body: Any = _UNSET,
+        *,
+        session_id: str | None = None,
+        message_id: str | None = None,
+        actor: Any = None,
+        priority: str = "normal",
+        deadline_ms: int | None = None,
+        wake: bool = True,
+        kind: str = "user",
+        reply_route: Any = None,
+    ) -> Any:
+        """Accept once, then wait through the subscription opened before submission.
+
+        Supports both the explicit Runtime form::
+
+            await loop.send(target, "hello", message_id="msg-1", actor=actor)
+
+        and the shorthand quickstart form (when opened via :meth:`open`)::
+
+            turn1 = await agent.send("hello")
+            turn2 = await agent.send("follow up", session_id=turn1.session_id)
+        """
+        import uuid as _uuid
+
+        effective_actor = self._resolve_actor(actor)
+        if body is _UNSET:
+            actual_body = target
+            if session_id is not None:
+                resolved_target = self._resolve_target(session_id)
+            else:
+                resolved_target = await self.new_session(actor=effective_actor)
+            effective_message_id = message_id if message_id is not None else _uuid.uuid4().hex
+        else:
+            if session_id is not None:
+                raise ValueError("pass EITHER target OR session_id — not both")
+            resolved_target = self._resolve_target(target)
+            actual_body = body
+            if message_id is None:
+                if not self._owns_runtime:
+                    raise TypeError("message_id is required when StatefulAgentLoop is constructed with runtime=")
+                effective_message_id = _uuid.uuid4().hex
+            else:
+                effective_message_id = message_id
+
         output = await self.client.send_and_subscribe(
-            target, body, message_id=message_id, actor=actor, priority=priority,
+            resolved_target, actual_body, message_id=effective_message_id, actor=effective_actor, priority=priority,
             deadline_ms=deadline_ms, wake=wake, kind=kind, reply_route=reply_route,
         )
         try:
@@ -1051,36 +1308,55 @@ class StatefulAgentLoop:
         finally:
             await output.aclose()
 
-    async def configure_session(self, target, *, actor, descriptor=None, cancel_propagation=None):
+    async def configure_session(self, target: Any, *, actor: Any = None, descriptor: Any = None, cancel_propagation: Any = None) -> Any:
         return await self.client.configure_session(
-            target, actor=actor, descriptor=descriptor, cancel_propagation=cancel_propagation,
+            self._resolve_target(target), actor=self._resolve_actor(actor), descriptor=descriptor, cancel_propagation=cancel_propagation,
         )
 
-    async def inspect_input(self, input_ref, *, actor):
-        return await self.client.inspect_input(input_ref, actor=actor)
+    async def inspect_input(self, input_ref: Any, *, actor: Any = None) -> Any:
+        return await self.client.inspect_input(input_ref, actor=self._resolve_actor(actor))
 
-    async def wait(self, input_ref, *, actor, deadline_ms=None):
-        return await self.client.wait(input_ref, actor=actor, deadline_ms=deadline_ms)
+    async def wait(self, input_ref: Any, *, actor: Any = None, deadline_ms: int | None = None) -> Any:
+        return await self.client.wait(input_ref, actor=self._resolve_actor(actor), deadline_ms=deadline_ms)
 
-    async def inspect(self, ref, *, actor):
-        return await self.client.inspect(ref, actor=actor)
+    async def inspect(self, ref: Any, *, actor: Any = None) -> Any:
+        return await self.client.inspect(self._resolve_target(ref), actor=self._resolve_actor(actor))
 
-    async def messages(self, target, *, actor, after_seq=None, limit=20):
-        return await self.client.messages(target, actor=actor, after_seq=after_seq, limit=limit)
+    async def messages(self, target: Any, *, actor: Any = None, after_seq: int | None = None, limit: int = 20) -> Any:
+        return await self.client.messages(
+            self._resolve_target(target), actor=self._resolve_actor(actor), after_seq=after_seq, limit=limit,
+        )
 
-    async def cancel(self, ref, *, actor, scope="self", reason="cancelled"):
-        return await self.client.cancel(ref, actor=actor, scope=scope, reason=reason)
+    async def cancel(self, ref: Any, *, actor: Any = None, scope: str = "self", reason: str = "cancelled") -> Any:
+        return await self.client.cancel(
+            self._resolve_target(ref), actor=self._resolve_actor(actor), scope=scope, reason=reason,
+        )
 
-    async def list_children(self, target, *, actor, cursor=None, limit=100):
-        return await self.client.list_children(target, actor=actor, cursor=cursor, limit=limit)
+    async def list_children(self, target: Any, *, actor: Any = None, cursor: Any = None, limit: int = 100) -> Any:
+        return await self.client.list_children(
+            self._resolve_target(target), actor=self._resolve_actor(actor), cursor=cursor, limit=limit,
+        )
 
-    async def aclose(self):
-        await self.client.aclose()
+    async def aclose(self) -> None:
+        if self._owns_runtime:
+            if self._owns_store:
+                await self.runtime.aclose(timeout_s=5.0)
+            else:
+                await self.runtime.worker.shutdown(timeout_s=5.0)
+                await self.runtime.client.aclose()
+                await self.runtime.transport.aclose()
+                if self.runtime.wake_transport is not None:
+                    await self.runtime.wake_transport.aclose()
+            if self._owns_llm is not None:
+                await self._owns_llm.close()
+                self._owns_llm = None
+        else:
+            await self.client.aclose()
 
-    async def __aenter__(self):
+    async def __aenter__(self) -> StatefulAgentLoop:
         return self
 
-    async def __aexit__(self, *exc):
+    async def __aexit__(self, *exc: Any) -> None:
         await self.aclose()
 
 

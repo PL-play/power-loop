@@ -72,70 +72,33 @@ pip install 'power-loop[anthropic]'     # + Anthropic Messages 传输层
 pip install 'power-loop[all]'           # + OpenAI / Anthropic / YAML 工作流 / PG & MySQL / MCP / OTel
 ```
 
-### 方式 A：单进程持久化运行时（`Runtime` + `StatefulAgentLoop`）
+### 方式 A：15 行持久化 Agent（`StatefulAgentLoop.open`）
 
-将多轮对话、工具执行与定时唤醒统一持久化到本地 SQLite（或 PostgreSQL / MySQL），底层共用同一套 6 表 Schema：
+将多轮对话、工具执行与定时唤醒统一持久化到本地 SQLite（或 PostgreSQL / MySQL），底层共用同一套 6 表 Schema，无需手写 `RuntimeDescriptor` / `TrustedActor` 样板代码：
 
 ```python
 import asyncio
 import os
-from uuid import uuid4
 
 from power_loop import (
-    AgentLoopConfig,
-    ExecutionEnvironment,
-    RegistryRuntimeFactory,
-    Runtime,
-    RuntimeDescriptor,
     StatefulAgentLoop,
-    TrustedActor,
     create_default_tool_registry,
     create_llm_service_from_env,
-    open_store,
 )
 
 
 async def main() -> None:
-    store = await open_store("sqlite:///./runtime.db", table_prefix="pl_")
-    llm = create_llm_service_from_env()
-
-    async def build_agent(descriptor, execution_context):
-        return ExecutionEnvironment(
-            llm=llm,
-            tool_registry=create_default_tool_registry(preset="core", workspace_dir=os.getcwd()),
-            config=AgentLoopConfig(system_prompt="You are a concise, durable coding agent."),
-        )
-
-    factory = RegistryRuntimeFactory()
-    # Protocol 43 规范要求 profile 引用带 '@215' 版本后缀，确保跨语言 descriptor 哈希一致
-    factory.register("assistant/default@215", build_agent)
-
-    runtime = Runtime(store=store, factory=factory, node_id="node-1", timers_enabled=True)
-    actor = TrustedActor(tenant_id="tenant-1", principal_id="user-1", session_id=None)
-    try:
-        await runtime.worker.start()
-        target = await runtime.open_session(
-            RuntimeDescriptor(
-                schema_version=2,
-                kind="agent",
-                definition_ref="assistant/default@215",
-                model_profile_ref=None,
-                tool_profile_ref="tools/default@215",
-                hook_profile_ref="hooks/default@215",
-                resource_profile_ref="resources/default@215",
-                config={},
-                host_context={},
-            ),
-            actor=actor,
-        )
-
-        # 高层便捷入口（StatefulAgentLoop 仅接受 runtime=）
-        loop = StatefulAgentLoop(runtime=runtime)
-        turn1 = await loop.send(target, "List the files in this workspace.", message_id=uuid4().hex, actor=actor)
-        turn2 = await loop.send(target, "Summarize README.md in 3 bullets.", message_id=uuid4().hex, actor=actor)
+    # 配置 POWER_LOOP_BASE_URL / POWER_LOOP_API_KEY / POWER_LOOP_MODEL，
+    # 或设置 POWER_LOOP_PROVIDER=echo 零密钥离线运行。
+    async with StatefulAgentLoop.open(
+        "sqlite:///./agent.db",
+        llm=create_llm_service_from_env(),
+        tool_registry=create_default_tool_registry(preset="core", workspace_dir=os.getcwd()),
+        system_prompt="You are a concise, durable coding agent.",
+    ) as agent:
+        turn1 = await agent.send("List the files in this workspace.")
+        turn2 = await agent.send("Summarize README.md in 3 bullets.", session_id=turn1.session_id)
         print(turn2.final_text)
-    finally:
-        await runtime.aclose(timeout_s=5)
 
 
 asyncio.run(main())
@@ -143,13 +106,27 @@ asyncio.run(main())
 
 ### 方式 B：多 Worker 共享部署（`Runtime` + `DatabasePollingTransport`）
 
-多个进程直连同一份 SQLite、PostgreSQL 16（`power-loop[postgres]`）或 MySQL 8.4（`power-loop[mysql]`），内置 `owner_epoch` 原子租约围栏，不依赖 Redis：
+多个进程（或需要显式多租户 `RuntimeDescriptor` / `TrustedActor` 身份的宿主服务）直连同一份 SQLite、PostgreSQL 16（`power-loop[postgres]`）或 MySQL 8.4（`power-loop[mysql]`），内置 `owner_epoch` 原子租约围栏，不依赖 Redis：
 
 ```python
-from power_loop import DatabasePollingTransport, Runtime, open_store
+from power_loop import (
+    AgentLoopConfig,
+    DatabasePollingTransport,
+    ExecutionEnvironment,
+    RegistryRuntimeFactory,
+    Runtime,
+    RuntimeDescriptor,
+    TrustedActor,
+    open_store,
+)
 from power_loop.agent.runtime_store import RuntimeInputStore
 
 store = await open_store("postgresql://user:pass@127.0.0.1:5432/app", table_prefix="pl_")
+async def build_agent(desc, ctx):
+    return ExecutionEnvironment(llm=llm, tool_registry=tools, config=AgentLoopConfig())
+
+factory = RegistryRuntimeFactory()
+factory.register("assistant/default@215", build_agent)
 runtime = Runtime(
     store=store,
     factory=factory,
@@ -159,10 +136,35 @@ runtime = Runtime(
 )
 await runtime.worker.start()
 
+actor = TrustedActor(tenant_id="tenant-1", principal_id="user-1", session_id=None)
+target = await runtime.open_session(
+    RuntimeDescriptor(
+        schema_version=2,
+        kind="agent",
+        definition_ref="assistant/default@215",
+        model_profile_ref=None,
+        tool_profile_ref="tools/default@215",
+        hook_profile_ref="hooks/default@215",
+        resource_profile_ref="resources/default@215",
+        config={},
+        host_context={},
+    ),
+    actor=actor,
+)
 receipt = await runtime.client.send(target, "Check the workspace and report status.", message_id="msg-1", actor=actor)
 result = await runtime.client.wait(receipt.input_ref, actor=actor)
 print(result.final_text)
 ```
+
+### 规范与跨语言版本兼容矩阵
+
+各语言 SDK 均遵循同一份语言无关协议规范（`power-loop-spec`），支持直接共用同一数据库实时互通：
+
+| 组件 | 包名 / 仓库 | 协议基线 | 运行环境 |
+|---|---|---|---|
+| **规范与一致性套件** | [`PL-play/power-loop-spec`](https://github.com/PL-play/power-loop-spec) | Schema 18 · Protocol 43 | 语言无关 DDL + JSON 测试向量 |
+| **Python SDK** | `power-loop`（`14.17.x`） | Schema 18 · Protocol 43 | Python `>= 3.11`（核心零依赖） |
+| **TypeScript SDK** | `@power-loop/sdk`（`2.1.x`） | Schema 18 · Protocol 43 | Node.js `>= 22.13.0`（原生 `node:sqlite`） |
 
 可离线运行脚本：[`examples/runtime_single_process.py`](examples/runtime_single_process.py) · [`examples/runtime_shared_workers.py`](examples/runtime_shared_workers.py)
 

@@ -293,3 +293,98 @@ async def test_build_skill_section_failure_paths_return_empty():
     assert build_skill_section(None) == ''
     assert build_skill_section('') == ''
     assert build_skill_section('/nonexistent/path/xyz-does-not-exist') == ''
+
+
+async def test_stateful_loop_open_quickstart_durability_and_restart(tmp_path):
+    """StatefulAgentLoop.open() supports 15-line quickstart, multi-turn resume across restarts,
+    bare session_id inspection/messages, and clean resource lifecycle."""
+    db_file = tmp_path / "quickstart.db"
+    dsn = f"sqlite:///{db_file}"
+
+    # 1. async with StatefulAgentLoop.open(...) form + tool execution + system_prompt
+    captured_prompts: list[str] = []
+
+    class _CaptureLLM(_Scripted):
+        async def complete(self, request, **kwargs):
+            captured_prompts.append(request.system_prompt or "")
+            return await super().complete(request, **kwargs)
+
+    llm1 = _CaptureLLM([
+        _tool_resp("tc1", "echo", '{"text":"hello-tool"}'),
+        LLMResponse(raw_text="turn1-answer"),
+        LLMResponse(raw_text="turn2-answer"),
+    ])
+    async with StatefulAgentLoop.open(
+        dsn,
+        llm=llm1,
+        tool_registry=_echo_registry(),
+        system_prompt="You are a concise test agent.",
+    ) as agent:
+        turn1 = await agent.send("first prompt")
+        assert turn1.status == "completed"
+        assert turn1.final_text == "turn1-answer"
+        assert turn1.session_id == turn1.target.session_id
+        assert "You are a concise test agent." in captured_prompts[0]
+
+        turn2 = await agent.send("second prompt", session_id=turn1.session_id)
+        assert turn2.status == "completed"
+        assert turn2.final_text == "turn2-answer"
+        assert turn2.session_id == turn1.session_id
+
+        # Bare string session_id works on messages() and inspect() with default actor
+        page = await agent.messages(turn1.session_id, limit=20)
+        assert len(page.items) >= 4
+        st = await agent.inspect(turn1.session_id)
+        assert st.execution_state == "idle"
+        sid = turn1.session_id
+
+    # 2. Re-open the same SQLite DB after restart using `await StatefulAgentLoop.open(...)` form
+    llm2 = _Scripted([LLMResponse(raw_text="reopened-answer")])
+    agent2 = await StatefulAgentLoop.open(dsn, llm=llm2)
+    try:
+        turn3 = await agent2.send("remember turn1?", session_id=sid)
+        assert turn3.status == "completed"
+        assert turn3.final_text == "reopened-answer"
+        # Turn 1's history was projected into the reopened session's LLM call
+        combined = "\n".join(str(m.get("content", "")) for m in llm2.calls[0])
+        assert "first prompt" in combined
+        assert "second prompt" in combined
+    finally:
+        await agent2.aclose()
+
+
+async def test_stateful_loop_open_preopened_store_and_validation_guards(store, agent_factory):
+    # Pre-opened store= MUST NOT be closed when StatefulAgentLoop.open(store=...) closes
+    llm = _Scripted([LLMResponse(raw_text="via-shared-store")])
+    async with StatefulAgentLoop.open(store=store, llm=llm) as agent:
+        res = await agent.send("ping")
+        assert res.final_text == "via-shared-store"
+        sid = res.session_id
+    # Store is still usable after agent.aclose()
+    rows = await store.load_active_messages(sid)
+    assert len(rows) == 2
+
+    # Passing both store= and non-default dsn= raises ValueError
+    with pytest.raises(ValueError, match="pass EITHER store= OR dsn="):
+        await StatefulAgentLoop.open("sqlite:///:memory:", store=store, llm=llm)
+
+    # Invalid definition_ref cleans up owned store cleanly on startup failure
+    with pytest.raises(ValueError, match="versioned definition name"):
+        await StatefulAgentLoop.open(":memory:", llm=llm, definition_ref="missing-version")
+
+    # Passing both target and session_id= raises ValueError
+    async with StatefulAgentLoop.open(":memory:", llm=llm) as agent:
+        target = await agent.new_session()
+        with pytest.raises(ValueError, match="pass EITHER target OR session_id"):
+            await agent.send(target, "hi", session_id=target.session_id)
+
+    # Explicit StatefulAgentLoop(runtime=...) still fails closed without actor/message_id
+    running = await agent_factory(_Scripted([LLMResponse(raw_text="ok")]))
+    facade = StatefulAgentLoop(runtime=running.runtime)
+    try:
+        with pytest.raises(TypeError, match="actor is required"):
+            await facade.send(running.target, "hi", message_id="m1")
+        with pytest.raises(TypeError, match="message_id is required"):
+            await facade.send(running.target, "hi", actor=running.actor)
+    finally:
+        await facade.aclose()

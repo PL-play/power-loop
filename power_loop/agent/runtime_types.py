@@ -195,6 +195,11 @@ class Result:
         object.__setattr__(self, "usage", freeze(self.usage or {}))
         object.__setattr__(self, "structured_output", freeze(self.structured_output))
 
+    @property
+    def session_id(self) -> str:
+        """Convenience alias for ``self.target.session_id``."""
+        return self.target.session_id
+
 
 @dataclass(frozen=True)
 class Status:

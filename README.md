@@ -72,70 +72,33 @@ pip install 'power-loop[anthropic]'     # + Anthropic Messages transport
 pip install 'power-loop[all]'           # + OpenAI, Anthropic, YAML workflows, PG/MySQL, MCP, OTel
 ```
 
-### Option A: Single-Process Durable Runtime (`Runtime` + `StatefulAgentLoop`)
+### Option A: 15-Line Durable Agent (`StatefulAgentLoop.open`)
 
-Persists full multi-turn history, tool calls, and timers to a local SQLite file (or PostgreSQL / MySQL DSN) using the exact same 6-table schema:
+Persists full multi-turn history, tool calls, and timers to a local SQLite file (or PostgreSQL / MySQL DSN) using the exact same 6-table schema — no manual `RuntimeDescriptor` or `TrustedActor` boilerplate required:
 
 ```python
 import asyncio
 import os
-from uuid import uuid4
 
 from power_loop import (
-    AgentLoopConfig,
-    ExecutionEnvironment,
-    RegistryRuntimeFactory,
-    Runtime,
-    RuntimeDescriptor,
     StatefulAgentLoop,
-    TrustedActor,
     create_default_tool_registry,
     create_llm_service_from_env,
-    open_store,
 )
 
 
 async def main() -> None:
-    store = await open_store("sqlite:///./runtime.db", table_prefix="pl_")
-    llm = create_llm_service_from_env()
-
-    async def build_agent(descriptor, execution_context):
-        return ExecutionEnvironment(
-            llm=llm,
-            tool_registry=create_default_tool_registry(preset="core", workspace_dir=os.getcwd()),
-            config=AgentLoopConfig(system_prompt="You are a concise, durable coding agent."),
-        )
-
-    factory = RegistryRuntimeFactory()
-    # Protocol 43 requires versioned '@215' profile refs for cross-language descriptor identity
-    factory.register("assistant/default@215", build_agent)
-
-    runtime = Runtime(store=store, factory=factory, node_id="node-1", timers_enabled=True)
-    actor = TrustedActor(tenant_id="tenant-1", principal_id="user-1", session_id=None)
-    try:
-        await runtime.worker.start()
-        target = await runtime.open_session(
-            RuntimeDescriptor(
-                schema_version=2,
-                kind="agent",
-                definition_ref="assistant/default@215",
-                model_profile_ref=None,
-                tool_profile_ref="tools/default@215",
-                hook_profile_ref="hooks/default@215",
-                resource_profile_ref="resources/default@215",
-                config={},
-                host_context={},
-            ),
-            actor=actor,
-        )
-
-        # High-level synchronous-feeling facade (StatefulAgentLoop takes runtime=)
-        loop = StatefulAgentLoop(runtime=runtime)
-        turn1 = await loop.send(target, "List the files in this workspace.", message_id=uuid4().hex, actor=actor)
-        turn2 = await loop.send(target, "Summarize README.md in 3 bullets.", message_id=uuid4().hex, actor=actor)
+    # Set POWER_LOOP_BASE_URL, POWER_LOOP_API_KEY, POWER_LOOP_MODEL
+    # — or set POWER_LOOP_PROVIDER=echo to run offline with zero API keys.
+    async with StatefulAgentLoop.open(
+        "sqlite:///./agent.db",
+        llm=create_llm_service_from_env(),
+        tool_registry=create_default_tool_registry(preset="core", workspace_dir=os.getcwd()),
+        system_prompt="You are a concise, durable coding agent.",
+    ) as agent:
+        turn1 = await agent.send("List the files in this workspace.")
+        turn2 = await agent.send("Summarize README.md in 3 bullets.", session_id=turn1.session_id)
         print(turn2.final_text)
-    finally:
-        await runtime.aclose(timeout_s=5)
 
 
 asyncio.run(main())
@@ -143,13 +106,27 @@ asyncio.run(main())
 
 ### Option B: Multi-Worker Shared Execution (`Runtime` + `DatabasePollingTransport`)
 
-Run multiple worker processes against the same SQLite, PostgreSQL 16 (`power-loop[postgres]`), or MySQL 8.4 (`power-loop[mysql]`) database with atomic `owner_epoch` lease fencing and zero Redis:
+Run multiple worker processes (or multi-tenant hosts with explicit `RuntimeDescriptor` / `TrustedActor` identity) against the same SQLite, PostgreSQL 16 (`power-loop[postgres]`), or MySQL 8.4 (`power-loop[mysql]`) database with atomic `owner_epoch` lease fencing and zero Redis:
 
 ```python
-from power_loop import DatabasePollingTransport, Runtime, open_store
+from power_loop import (
+    AgentLoopConfig,
+    DatabasePollingTransport,
+    ExecutionEnvironment,
+    RegistryRuntimeFactory,
+    Runtime,
+    RuntimeDescriptor,
+    TrustedActor,
+    open_store,
+)
 from power_loop.agent.runtime_store import RuntimeInputStore
 
 store = await open_store("postgresql://user:pass@127.0.0.1:5432/app", table_prefix="pl_")
+async def build_agent(desc, ctx):
+    return ExecutionEnvironment(llm=llm, tool_registry=tools, config=AgentLoopConfig())
+
+factory = RegistryRuntimeFactory()
+factory.register("assistant/default@215", build_agent)
 runtime = Runtime(
     store=store,
     factory=factory,
@@ -159,10 +136,35 @@ runtime = Runtime(
 )
 await runtime.worker.start()
 
+actor = TrustedActor(tenant_id="tenant-1", principal_id="user-1", session_id=None)
+target = await runtime.open_session(
+    RuntimeDescriptor(
+        schema_version=2,
+        kind="agent",
+        definition_ref="assistant/default@215",
+        model_profile_ref=None,
+        tool_profile_ref="tools/default@215",
+        hook_profile_ref="hooks/default@215",
+        resource_profile_ref="resources/default@215",
+        config={},
+        host_context={},
+    ),
+    actor=actor,
+)
 receipt = await runtime.client.send(target, "Check the workspace and report status.", message_id="msg-1", actor=actor)
 result = await runtime.client.wait(receipt.input_ref, actor=actor)
 print(result.final_text)
 ```
+
+### Spec & Cross-Language Compatibility
+
+All SDKs implement the same language-neutral wire and storage contract (`power-loop-spec`) and interoperate live over the same database:
+
+| Component | Package / Repo | Contract Baseline | Runtime |
+|---|---|---|---|
+| **Specification** | [`PL-play/power-loop-spec`](https://github.com/PL-play/power-loop-spec) | Schema 18 · Protocol 43 | Language-neutral DDL + JSON vectors |
+| **Python SDK** | `power-loop` (`14.17.x`) | Schema 18 · Protocol 43 | Python `>= 3.11` (pure stdlib core) |
+| **TypeScript SDK** | `@power-loop/sdk` (`2.1.x`) | Schema 18 · Protocol 43 | Node.js `>= 22.13.0` (`node:sqlite`) |
 
 Runnable offline scripts: [`examples/runtime_single_process.py`](examples/runtime_single_process.py) · [`examples/runtime_shared_workers.py`](examples/runtime_shared_workers.py)
 
