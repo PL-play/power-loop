@@ -111,8 +111,11 @@ SPAWN_AGENT_DEFINITION = ToolDefinition(
                 "default": False,
                 "description": (
                     "create only: when true (for ephemeral/one-off tasks), automatically soft-close "
-                    "this child after it cleanly finishes and delivers its final agent_result (stays "
-                    "open while awaiting message_agent replies or if it fails; instruct the child to "
+                    "this child after it cleanly finishes and delivers its final agent_result "
+                    "(if the child finished with an unclosed child->parent message_agent, it still "
+                    "closes cleanly while retaining 1 automatic rewake quota so you can reply via "
+                    "message_agent to wake and continue it once; stays open if it fails or has "
+                    "active sub-children/timers; instruct the child to "
                     "save durable outputs to workspace files such as briefs/<topic>.md)."
                 ),
             },
@@ -230,7 +233,7 @@ async def _handle_spawn_agent(
     if action == "send":
         return (
             "Error: spawn_agent(action='send') has been retired; "
-            "use message_agent(target='<sub_session>', ...) to send messages or instructions to a child agent."
+            "use message_agent(target_session_id='<sub_session>', ...) to send messages or instructions to a child agent."
         )
     if action not in {"create", "list", "tree", "status", "messages", "subscribe", "unsubscribe", "cancel", "close"}:
         return "Error: action must be one of create, list, tree, status, messages, subscribe, unsubscribe, cancel, close."

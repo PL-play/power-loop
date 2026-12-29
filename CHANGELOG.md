@@ -18,6 +18,16 @@ This project follows Semantic Versioning and implements **Schema 18 + Protocol 4
 ### Fixed
 - `multimodal._check_regular_file`: evaluate `MAX_ATTACHMENT_BYTES` dynamically at call time rather than binding at function definition time (fixes size enforcement in environments without Pillow).
 
+## [14.18.0] - 2026-12-29
+
+### Changed
+- **Strictly Non-Blocking `message_agent` & Unified `auto_close` Rewake Quota (`0 / 1 / ∞`)**:
+  - Removed blocking Condition 4 (`awaiting_reply_send_index` / `waiting_reply`) suspension and legacy `continuation_mode` / `default_if_continuing` parameters so `message_agent` never suspends an agent loop or withholds `agent_result`.
+  - Accepted both `target_session_id` (primary) and `target` (backward-compatible alias) with strict conflict validation (`invalid_options`).
+  - Tracked unclosed child-to-parent `message_agent` turns across `accept_and_claim`, `claim`, `reclaim`, `claim_follow_up`, and queued replies (`+0` hot-path SQL, zero Schema 18 DDL), delivering structured `unclosed_message_agent`, `rewake_remaining`, and normative `notice` fields in `agent_result`.
+  - Granted a 1-shot automatic `rewake_quota` (`1 -> 0`) when an `auto_close=True` child finishes with an unclosed parent message, allowing the direct parent to reopen the closed child in place via `message_agent` with full history (or ignore with zero active-list clutter), while `close()`, `set_lifecycle('closed')`, and `cancel()` clear any remaining quota and subtree event subscriptions stay synchronized across revivable closed children.
+  - Surfaced `rewake_remaining` in `list(include_closed=True)`, `status`, `tree`, and `power-loop inspect` (both overview and detail modes).
+
 ## [14.17.1] - 2026-12-29
 
 ### Fixed

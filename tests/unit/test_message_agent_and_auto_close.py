@@ -74,30 +74,34 @@ def test_message_agent_schema_and_description_budget():
     assert props["delivery"]["enum"] == ["follow_up", "steer"]
     assert props["delivery"]["default"] == "follow_up"
     assert "urgent" not in props
+    assert "continuation_mode" not in props
+    assert "default_if_continuing" not in props
+    assert "target_session_id" in props and "target" in props
     assert "auto_close" in SPAWN_AGENT_DEFINITION.input_schema["properties"]
     assert "[SYSTEM · AGENT_MESSAGE · 子 Agent 向上级发来消息]" in MESSAGE_AGENT_DEFINITION.description
     assert "[SYSTEM · AGENT_MESSAGE · 上级 Agent 发来回复/指令]" in MESSAGE_AGENT_DEFINITION.description
 
 
 @pytest.mark.asyncio
-async def test_auto_close_survives_multi_turn_question_without_pass_turn_and_progress_update(
+async def test_auto_close_nonblocking_question_closes_with_rewake_quota_and_reopens_once(
     registry_store,
 ):
-    """Design 276 core contract:
-    1. Ephemeral child (auto_close=True) asks parent a question OMITTING continuation_mode
-       (smart default -> waiting_after_pass_turn), ALSO emits a progress update in the same send
-       (must NOT clear awaiting_reply_*), and FORGETS pass_turn!
-    2. Child stays open in waiting_reply (no premature agent_result, no auto_close).
-    3. Parent checks tree (sees auto_close=True & waiting_reply), replies via message_agent(delivery='steer').
-    4. Child finishes cleanly on send #2 -> parent receives agent_result starting with
-       {"auto_closed":true,...}, child atomically transitions to lifecycle='closed', disappears
-       from default list/tree, and appears with include_closed=True."""
+    """Design 291 core contract:
+    1. Ephemeral child (auto_close=True) asks parent a question via non-blocking message_agent
+       and finishes send #1 cleanly (no blocking Condition 4 suspension!).
+    2. Child immediately auto-closes (lifecycle='closed', rewake_quota=1) and delivers AGENT_RESULT
+       with unclosed_message_agent=true + rewake_remaining=1; child disappears from default list/tree
+       but shows rewake_remaining=1 in list(include_closed=True) / status.
+    3. Parent replies via message_agent(target_session_id=child_sid, delivery='steer') -> atomically
+       consumes rewake_quota (1 -> 0) and reopens child (closed -> open) for send #2.
+    4. Child finishes cleanly on send #2 without new unclosed messages -> closes permanently
+       (rewake_quota=0), parent receives AGENT_RESULT without unclosed_message_agent."""
     store, _ = registry_store
     child_sid_box: list[str] = []
-    child_send1_finished = asyncio.Event()
     parent_replied = [False]
-    tree_while_waiting: list[dict[str, Any]] = []
-    list_after_close: list[dict[str, Any]] = []
+    list_while_closed_revivable: list[dict[str, Any]] = []
+    status_while_closed_revivable: list[dict[str, Any]] = []
+    list_after_final_close: list[dict[str, Any]] = []
     list_with_closed: list[dict[str, Any]] = []
     parent_agent_results: list[str] = []
 
@@ -113,16 +117,15 @@ async def test_auto_close_survives_multi_turn_question_without_pass_turn_and_pro
                 (str(m.get("content") or "") for m in reversed(msgs) if m.get("role") == "user"),
                 "",
             )
-            all_tools = [
-                (str(m.get("tool_call_id") or ""), str(m.get("content") or ""))
+            by_cid = {
+                str(m.get("tool_call_id") or ""): str(m.get("content") or "")
                 for m in msgs
                 if m.get("role") == "tool"
-            ]
-            by_cid = dict(all_tools)
+            }
 
             if sid == "ac-parent":
                 if "FINAL_BRIEF_READY" in user_texts:
-                    if not parent_agent_results:
+                    if not any("FINAL_BRIEF_READY" in r for r in parent_agent_results):
                         parent_agent_results.append(last_user)
                     if "p-list-open" not in by_cid:
                         return LLMResponse(
@@ -132,29 +135,36 @@ async def test_auto_close_survives_multi_turn_question_without_pass_turn_and_pro
                                 _tc("p-list-all", "spawn_agent", {"action": "list", "include_closed": True}),
                             ],
                         )
-                    list_after_close.append(json.loads(by_cid["p-list-open"]))
+                    list_after_final_close.append(json.loads(by_cid["p-list-open"]))
                     list_with_closed.append(json.loads(by_cid["p-list-all"]))
                     return LLMResponse(raw_text="PARENT_ALL_DONE")
 
-                if "WHICH_SCHEME_A_OR_B" in user_texts and not parent_replied[0]:
-                    if "p-tree" not in by_cid:
-                        # Wait until child has finished send #1 (after forgetting pass_turn) and
-                        # settled to idle + waiting_reply so we deterministically verify Condition 4!
-                        await asyncio.wait_for(child_send1_finished.wait(), timeout=6.0)
+                if "FIRST_TURN_DONE" in user_texts and not parent_replied[0]:
+                    if not any("FIRST_TURN_DONE" in r for r in parent_agent_results):
+                        parent_agent_results.append(last_user)
+                    if "p-inspect" not in by_cid:
                         await _wait_for_session(
                             store, child_sid_box[0],
-                            lambda r: r["execution_state"] == "idle" and int(r["send_index"]) == 1,
+                            lambda r: (
+                                r["execution_state"] == "idle"
+                                and r["lifecycle"] == "closed"
+                                and int(r["send_index"]) == 1
+                            ),
                         )
                         return LLMResponse(
                             raw_text="",
-                            tool_calls=[_tc("p-tree", "spawn_agent", {"action": "tree"})],
+                            tool_calls=[
+                                _tc("p-inspect", "spawn_agent", {"action": "list", "include_closed": True}),
+                                _tc("p-status", "spawn_agent", {"action": "status", "sub_session": child_sid_box[0]}),
+                            ],
                         )
                     if "p-reply" not in by_cid:
-                        tree_while_waiting.append(json.loads(by_cid["p-tree"]))
+                        list_while_closed_revivable.append(json.loads(by_cid["p-inspect"]))
+                        status_while_closed_revivable.append(json.loads(by_cid["p-status"]))
                         return LLMResponse(
                             raw_text="",
                             tool_calls=[_tc("p-reply", "message_agent", {
-                                "target": child_sid_box[0],
+                                "target_session_id": child_sid_box[0],
                                 "kind": "reply",
                                 "delivery": "steer",
                                 "message": "USE_SCHEME_B",
@@ -163,7 +173,7 @@ async def test_auto_close_survives_multi_turn_question_without_pass_turn_and_pro
                     parent_replied[0] = True
                     return LLMResponse(raw_text="PARENT_REPLIED")
 
-                if "p-spawn" not in by_cid:
+                if not child_sid_box and "p-spawn" not in by_cid:
                     return LLMResponse(
                         raw_text="",
                         tool_calls=[_tc("p-spawn", "spawn_agent", {
@@ -174,7 +184,7 @@ async def test_auto_close_survives_multi_turn_question_without_pass_turn_and_pro
                             "auto_close": True,
                         })],
                     )
-                if not child_sid_box:
+                if not child_sid_box and "p-spawn" in by_cid:
                     rec = json.loads(by_cid["p-spawn"])
                     assert rec.get("auto_close") is True
                     child_sid_box.append(rec["session_id"])
@@ -184,32 +194,19 @@ async def test_auto_close_survives_multi_turn_question_without_pass_turn_and_pro
                 if "USE_SCHEME_B" in user_texts:
                     return LLMResponse(raw_text="FINAL_BRIEF_READY: briefs/x.md (Scheme B)")
                 if "c-q" not in by_cid:
-                    # Omit continuation_mode -> smart default waiting_after_pass_turn!
                     return LLMResponse(
                         raw_text="",
                         tool_calls=[_tc("c-q", "message_agent", {
-                            "target": "parent",
+                            "target_session_id": "parent",
                             "kind": "question",
                             "message": "WHICH_SCHEME_A_OR_B",
                             "options": ["A", "B"],
                         })],
                     )
-                if "c-prog" not in by_cid:
-                    q_out = json.loads(by_cid["c-q"])
-                    assert q_out["continuation_mode"] == "waiting_after_pass_turn"
-                    assert q_out["delivery"] == "follow_up"
-                    # Send a progress update in the SAME send -> must NOT clear awaiting_reply_*!
-                    return LLMResponse(
-                        raw_text="",
-                        tool_calls=[_tc("c-prog", "message_agent", {
-                            "target": "parent",
-                            "kind": "progress",
-                            "message": "drafting skeleton while waiting",
-                        })],
-                    )
-                # Deliberately FORGET pass_turn -> Condition 4 must STILL suspend & NOT auto_close!
-                child_send1_finished.set()
-                return LLMResponse(raw_text="I asked my parent and am waiting.")
+                q_out = json.loads(by_cid["c-q"])
+                assert "continuation_mode" not in q_out
+                assert q_out["delivery"] == "follow_up"
+                return LLMResponse(raw_text="FIRST_TURN_DONE: waiting if you want to reply")
 
             return LLMResponse(raw_text="ok")
 
@@ -234,45 +231,52 @@ async def test_auto_close_survives_multi_turn_question_without_pass_turn_and_pro
         await rt.client.wait(r0.input_ref, actor=ACTOR, deadline_ms=now_ms() + 8000)
 
         deadline = time.monotonic() + 8.0
-        while time.monotonic() < deadline and not list_after_close:
+        while time.monotonic() < deadline and not list_after_final_close:
             await asyncio.sleep(0.05)
 
         assert child_sid_box
         csid = child_sid_box[0]
-        assert len(parent_agent_results) == 1
-        assert '{"auto_closed": true,' in parent_agent_results[0]
-        assert "FINAL_BRIEF_READY" in parent_agent_results[0]
+        assert len(parent_agent_results) == 2
+        # First AGENT_RESULT: auto_closed=true, unclosed_message_agent=true, rewake_remaining=1
+        assert '"auto_closed": true' in parent_agent_results[0]
+        assert '"unclosed_message_agent": true' in parent_agent_results[0]
+        assert '"rewake_remaining": 1' in parent_agent_results[0]
+        # Second AGENT_RESULT: clean completion without unclosed_message_agent
+        assert '"auto_closed": true' in parent_agent_results[1]
+        assert '"unclosed_message_agent"' not in parent_agent_results[1]
+        assert "FINAL_BRIEF_READY" in parent_agent_results[1]
 
-        # During Q&A wait (after child forgot pass_turn and settled), child was open with waiting_reply!
-        assert tree_while_waiting
-        kids = tree_while_waiting[0]["children"]
-        assert len(kids) == 1
-        assert kids[0]["session_id"] == csid
-        assert kids[0]["auto_close"] is True
-        assert kids[0]["lifecycle"] == "open"
-        assert kids[0]["phase_state"] == "waiting_reply"
+        # While closed with quota=1, include_closed list & status expose rewake_remaining=1
+        assert list_while_closed_revivable
+        assert list_while_closed_revivable[0]["children"][0]["rewake_remaining"] == 1
+        assert status_while_closed_revivable[0]["rewake_remaining"] == 1
+        assert status_while_closed_revivable[0]["lifecycle"] == "closed"
 
-        # After clean send #2 completion, child is lifecycle='closed' and vanished from default list!
-        crow = await store._db.fetchone(f"SELECT lifecycle,send_index FROM {store.t.sessions} WHERE session_id=?", (csid,))
+        # After clean send #2 completion, child is permanently closed (rewake_quota=0)
+        crow = await store._db.fetchone(
+            f"SELECT lifecycle,send_index,result_route_json FROM {store.t.sessions} WHERE session_id=?",
+            (csid,),
+        )
         assert crow["lifecycle"] == "closed" and int(crow["send_index"]) == 2
-        assert list_after_close[0]["count"] == 0
+        route_final = json.loads(crow["result_route_json"])
+        assert "rewake_quota" not in route_final
+        assert list_after_final_close[0]["count"] == 0
         assert list_with_closed[0]["count"] == 1
         assert list_with_closed[0]["children"][0]["lifecycle"] == "closed"
-        assert list_with_closed[0]["children"][0]["auto_close"] is True
+        assert "rewake_remaining" not in list_with_closed[0]["children"][0]
     finally:
-        child_send1_finished.set()
         await rt.worker.shutdown(timeout_s=3, cancel_running=True)
         await rt.client.aclose()
         await rt.transport.aclose()
 
 
 @pytest.mark.asyncio
-async def test_auto_close_explicit_continuing_supersedes_blocking_ask_in_same_send(registry_store):
-    """Explicit continuation_mode='continuing' with kind='heads_up' in the same send clears
-    awaiting_reply_* and lets an auto_close child finish and close in send #1."""
+async def test_auto_close_parent_ignores_unclosed_message_zero_list_pollution(registry_store):
+    """Design 291 Scenario 2: child sends heads_up/question and finishes send #1; parent chooses
+    not to reply -> child stays closed (rewake_quota=1) with zero active list pollution."""
     store, _ = registry_store
     child_sid_box: list[str] = []
-    supersede_receipts: list[dict[str, Any]] = []
+    list_open_after: list[dict[str, Any]] = []
     parent_done = asyncio.Event()
 
     class _Model:
@@ -281,49 +285,42 @@ async def test_auto_close_explicit_continuing_supersedes_blocking_ask_in_same_se
 
             sid = get_execution_context().session_id
             msgs = [m for m in request.messages if isinstance(m, dict)]
-            last_user = next((str(m.get("content") or "") for m in reversed(msgs) if m.get("role") == "user"), "")
-            turn_tools = []
-            for m in reversed(msgs):
-                if m.get("role") == "user":
-                    break
-                if m.get("role") == "tool":
-                    turn_tools.append(str(m.get("content") or ""))
-            turn_tools.reverse()
+            user_texts = "\n".join(str(m.get("content") or "") for m in msgs if m.get("role") == "user")
+            by_cid = {
+                str(m.get("tool_call_id") or ""): str(m.get("content") or "")
+                for m in msgs
+                if m.get("role") == "tool"
+            }
 
             if sid == "sup-parent":
-                if "RESOLVED_MYSELF" in last_user:
+                if "FINISHED_WITHOUT_WAIT" in user_texts:
+                    if "p-list" not in by_cid:
+                        return LLMResponse(
+                            raw_text="",
+                            tool_calls=[_tc("p-list", "spawn_agent", {"action": "list"})],
+                        )
+                    list_open_after.append(json.loads(by_cid["p-list"]))
                     parent_done.set()
-                    return LLMResponse(raw_text="ACK")
-                if not turn_tools and "AGENT_MESSAGE" not in last_user:
+                    return LLMResponse(raw_text="ACK_IGNORED")
+                if not child_sid_box and "sp" not in by_cid:
                     return LLMResponse(
                         raw_text="",
                         tool_calls=[_tc("sp", "spawn_agent", {
                             "action": "create", "task": "check", "system_prompt": "ROLE:SUP", "auto_close": True,
                         })],
                     )
-                if turn_tools:
-                    child_sid_box.append(json.loads(turn_tools[0])["session_id"])
+                if not child_sid_box and "sp" in by_cid:
+                    child_sid_box.append(json.loads(by_cid["sp"])["session_id"])
                 return LLMResponse(raw_text="WAIT")
 
-            if len(turn_tools) == 0:
+            if "q1" not in by_cid:
                 return LLMResponse(
                     raw_text="",
                     tool_calls=[_tc("q1", "message_agent", {
-                        "target": "parent", "kind": "question", "message": "need hint",
+                        "target_session_id": "parent", "kind": "heads_up", "message": "fyi progress",
                     })],
                 )
-            if len(turn_tools) == 1:
-                return LLMResponse(
-                    raw_text="",
-                    tool_calls=[_tc("hu1", "message_agent", {
-                        "target": "parent",
-                        "kind": "heads_up",
-                        "continuation_mode": "continuing",
-                        "message": "found answer myself, finishing now",
-                    })],
-                )
-            supersede_receipts.append(json.loads(turn_tools[1]))
-            return LLMResponse(raw_text="RESOLVED_MYSELF")
+            return LLMResponse(raw_text="FINISHED_WITHOUT_WAIT")
 
         async def close(self):
             pass
@@ -346,9 +343,9 @@ async def test_auto_close_explicit_continuing_supersedes_blocking_ask_in_same_se
         await rt.client.wait(r0.input_ref, actor=ACTOR, deadline_ms=now_ms() + 8000)
         await asyncio.wait_for(parent_done.wait(), timeout=8.0)
 
-        assert supersede_receipts and supersede_receipts[0].get("cleared_awaiting_reply") is True
         crow = await _wait_for_session(store, child_sid_box[0], lambda r: r["lifecycle"] == "closed")
         assert int(crow["send_index"]) == 1
+        assert list_open_after and list_open_after[0]["count"] == 0
     finally:
         await rt.worker.shutdown(timeout_s=3, cancel_running=True)
         await rt.client.aclose()
@@ -648,18 +645,23 @@ async def test_gate1_suspended_drain_does_not_emit_false_auto_closed(registry_st
 
 
 @pytest.mark.asyncio
-async def test_gate1_failed_explicit_continuing_supersede_preserves_blocking_wait(registry_store):
-    """Gate-1 P1-2: if a child's explicit continuation_mode='continuing' supersede raises
-    RuntimeRequestError during delivery, the prior blocking question's awaiting_reply_* marker
-    MUST remain intact so the child stays open and waits instead of prematurely auto-closing."""
+async def test_gate1_failed_message_agent_compensates_outbound_stamp_without_wiping_prior_success(
+    registry_store,
+):
+    """Design 291 P2-R2-1:
+    1. If a child's ONLY message_agent(parent) fails with RuntimeRequestError (e.g. parent_wake_hook),
+       the pre-delivery last_outbound_msg_seq/id stamp is compensated so child closes cleanly with
+       rewake_quota=0 and NO unclosed_message_agent notice.
+    2. If an earlier message_agent(parent) succeeded in the same send and a second one fails,
+       compensation restores the prior successful stamp (does NOT erase it)."""
     store, _ = registry_store
     from power_loop import MessageParentHookContext, RuntimeRequestError
 
     child_sid_box: list[str] = []
     child_done_s1 = asyncio.Event()
 
-    async def _fail_second_hook(hctx: MessageParentHookContext) -> dict[str, Any] | None:
-        if "SUPERSEDE_FAIL" in hctx.envelope_text:
+    async def _fail_on_marker(hctx: MessageParentHookContext) -> dict[str, Any] | None:
+        if "FAIL_DELIVERY" in hctx.envelope_text:
             raise RuntimeRequestError("capacity_exceeded", "simulated hook failure")
         return None
 
@@ -676,36 +678,49 @@ async def test_gate1_failed_explicit_continuing_supersede_preserves_blocking_wai
                 if "sp" not in by_cid:
                     return LLMResponse(
                         raw_text="",
-                        tool_calls=[_tc("sp", "spawn_agent", {
-                            "action": "create", "task": "ask", "system_prompt": "ROLE:P12", "auto_close": True,
-                        })],
+                        tool_calls=[
+                            _tc("sp", "spawn_agent", {
+                                "action": "create", "task": "only-fail", "system_prompt": "ROLE:P12_FAIL_ONLY", "auto_close": True,
+                            }),
+                            _tc("sp2", "spawn_agent", {
+                                "action": "create", "task": "ok-then-fail", "system_prompt": "ROLE:P12_OK_THEN_FAIL", "auto_close": True,
+                            }),
+                        ],
                     )
                 if not child_sid_box:
                     child_sid_box.append(json.loads(by_cid["sp"])["session_id"])
+                    child_sid_box.append(json.loads(by_cid["sp2"])["session_id"])
                 return LLMResponse(raw_text="WAIT")
 
-            if "ROLE:P12" in sys_prompt:
-                if "q1" not in by_cid:
+            if "ROLE:P12_FAIL_ONLY" in sys_prompt:
+                if "f1" not in by_cid:
                     return LLMResponse(
                         raw_text="",
-                        tool_calls=[_tc("q1", "message_agent", {
-                            "target": "parent", "kind": "question", "message": "FIRST_BLOCKING_Q",
+                        tool_calls=[_tc("f1", "message_agent", {
+                            "target_session_id": "parent", "kind": "question", "message": "FAIL_DELIVERY",
                         })],
                     )
-                if "sup-fail" not in by_cid:
+                assert by_cid["f1"].startswith("Error:")
+                return LLMResponse(raw_text="FAIL_ONLY_DONE")
+
+            if "ROLE:P12_OK_THEN_FAIL" in sys_prompt:
+                if "ok1" not in by_cid:
                     return LLMResponse(
                         raw_text="",
-                        tool_calls=[_tc("sup-fail", "message_agent", {
-                            "target": "parent", "kind": "heads_up",
-                            "continuation_mode": "continuing", "message": "SUPERSEDE_FAIL",
+                        tool_calls=[_tc("ok1", "message_agent", {
+                            "target_session_id": "parent", "kind": "question", "message": "OK_FIRST",
                         })],
                     )
-                assert by_cid["sup-fail"].startswith("Error:")
+                if "f2" not in by_cid:
+                    return LLMResponse(
+                        raw_text="",
+                        tool_calls=[_tc("f2", "message_agent", {
+                            "target_session_id": "parent", "kind": "heads_up", "message": "FAIL_DELIVERY",
+                        })],
+                    )
+                assert by_cid["f2"].startswith("Error:")
                 child_done_s1.set()
-                return LLMResponse(
-                    raw_text="",
-                    tool_calls=[_tc("pt", "pass_turn", {"reason": "still waiting for first question"})],
-                )
+                return LLMResponse(raw_text="OK_THEN_FAIL_DONE")
             return LLMResponse(raw_text="ok")
 
         async def close(self):
@@ -717,7 +732,7 @@ async def test_gate1_failed_explicit_continuing_supersede_preserves_blocking_wai
     async def _build(_d, _c):
         reg = create_default_tool_registry(preset="core", bind=False)
         register_spawn_agent(reg, overwrite=True)
-        register_message_agent(reg, overwrite=True, parent_wake_hook=_fail_second_hook)
+        register_message_agent(reg, overwrite=True, parent_wake_hook=_fail_on_marker)
         return ExecutionEnvironment(model, reg, AgentLoopConfig(context_budget_tokens=10**9))
 
     factory.register(DESCRIPTOR.definition_ref, _build)
@@ -731,19 +746,20 @@ async def test_gate1_failed_explicit_continuing_supersede_preserves_blocking_wai
         r0 = await rt.client.send(parent, "go", message_id="m0", actor=ACTOR)
         await rt.client.wait(r0.input_ref, actor=ACTOR, deadline_ms=now_ms() + 8000)
         await asyncio.wait_for(child_done_s1.wait(), timeout=6.0)
-        crow = await _wait_for_session(
+        c1 = await _wait_for_session(
             store, child_sid_box[0],
-            lambda r: r["execution_state"] == "idle" and int(r["send_index"]) == 1,
+            lambda r: r["execution_state"] == "idle" and r["lifecycle"] == "closed",
         )
-        # Child MUST remain open & waiting_continuation (NOT auto-closed!)
-        assert crow["lifecycle"] == "open"
-        route = json.loads(crow["result_route_json"])
-        assert route.get("awaiting_reply_send_index") == 1
-        qrow = await store._db.fetchone(
-            f"SELECT status FROM {store.t.follow_up_queue} WHERE session_id=? ORDER BY id ASC LIMIT 1",
-            (child_sid_box[0],),
+        c2 = await _wait_for_session(
+            store, child_sid_box[1],
+            lambda r: r["execution_state"] == "idle" and r["lifecycle"] == "closed",
         )
-        assert qrow["status"] == "waiting_continuation"
+        # c1 had ONLY a failed message_agent -> compensated cleanly -> rewake_quota NOT granted!
+        r1 = json.loads(c1["result_route_json"])
+        assert "rewake_quota" not in r1 and "last_outbound_msg_seq" not in r1
+        # c2 had a prior successful message_agent + a second failed one -> prior stamp preserved -> rewake_quota == 1!
+        r2 = json.loads(c2["result_route_json"])
+        assert r2.get("rewake_quota") == 1
     finally:
         await rt.worker.shutdown(timeout_s=3, cancel_running=True)
         await rt.client.aclose()
@@ -1116,13 +1132,14 @@ async def test_message_agent_steer_preempts_multi_tool_batch_while_follow_up_pre
 async def test_auto_close_three_turn_dialog_writes_workspace_file_and_rejects_post_close_message(
     registry_store, tmp_path,
 ):
-    """Dedicated E2E test for multi-turn (3 sends) auto_close=True ephemeral child:
-    - Send 1: asks question #1 -> stays open (waiting_reply)
-    - Send 2: parent replies (follow_up) -> child asks conflict #2 (explicit waiting_after_pass_turn + pass_turn)
-      -> STILL stays open (waiting_reply)
-    - Send 3: parent replies (steer) -> child writes briefs/report.md to workspace and finishes cleanly
-      -> atomically closes (lifecycle='closed', vanished from default list/tree, briefs/report.md intact)
-      -> parent's subsequent message_agent(target=child_sid) cleanly returns session_closed Error!"""
+    """Design 291 Scenario 4 (multi-round relay): 3-send auto_close=True ephemeral child:
+    - Send 1: asks question #1 -> auto-closes with rewake_quota=1
+    - Send 2: parent replies (follow_up) -> reopens (1->0) -> child asks conflict #2 -> auto-closes
+      with refreshed rewake_quota=1
+    - Send 3: parent replies (steer) -> reopens (1->0) -> child writes briefs/report.md and finishes
+      cleanly without new unclosed message_agent -> permanently closes (rewake_quota=0, vanished
+      from default list/tree, briefs/report.md intact)
+      -> parent's subsequent message_agent(target_session_id=child_sid) cleanly returns session_closed Error!"""
     store, _ = registry_store
     child_sid_box: list[str] = []
     replied_round_1 = [False]
@@ -1156,7 +1173,7 @@ async def test_auto_close_three_turn_dialog_writes_workspace_file_and_rejects_po
                             tool_calls=[
                                 _tc("p-post-tree", "spawn_agent", {"action": "tree"}),
                                 _tc("p-post-msg", "message_agent", {
-                                    "target": child_sid_box[0],
+                                    "target_session_id": child_sid_box[0],
                                     "kind": "instruction",
                                     "message": "one more thing after auto_close",
                                 }),
@@ -1168,14 +1185,12 @@ async def test_auto_close_three_turn_dialog_writes_workspace_file_and_rejects_po
                     return LLMResponse(raw_text="P_COMPLETE")
                 if "CONFLICT_ROUND_2" in user_texts and not replied_round_2[0]:
                     if "p-st-2" not in by_cid:
-                        # Wait for child send #2 to settle to idle before inspecting status & replying
-                        # (eliminates async steer/follow_up piggyback race and proves auto_close stayed open).
                         await _wait_for_session(
                             store,
                             child_sid_box[0],
                             lambda r: (
                                 r["execution_state"] == "idle"
-                                and r["lifecycle"] == "open"
+                                and r["lifecycle"] == "closed"
                                 and int(r["send_index"]) == 2
                             ),
                         )
@@ -1190,7 +1205,7 @@ async def test_auto_close_three_turn_dialog_writes_workspace_file_and_rejects_po
                     return LLMResponse(
                         raw_text="",
                         tool_calls=[_tc("p-rep-2", "message_agent", {
-                            "target": child_sid_box[0], "kind": "reply",
+                            "target_session_id": child_sid_box[0], "kind": "reply",
                             "delivery": "steer", "message": "DECISION_2_GO_AHEAD",
                         })],
                     )
@@ -1201,7 +1216,7 @@ async def test_auto_close_three_turn_dialog_writes_workspace_file_and_rejects_po
                             child_sid_box[0],
                             lambda r: (
                                 r["execution_state"] == "idle"
-                                and r["lifecycle"] == "open"
+                                and r["lifecycle"] == "closed"
                                 and int(r["send_index"]) == 1
                             ),
                         )
@@ -1216,7 +1231,7 @@ async def test_auto_close_three_turn_dialog_writes_workspace_file_and_rejects_po
                     return LLMResponse(
                         raw_text="",
                         tool_calls=[_tc("p-rep-1", "message_agent", {
-                            "target": child_sid_box[0], "kind": "reply",
+                            "target_session_id": child_sid_box[0], "kind": "reply",
                             "delivery": "follow_up", "message": "ANSWER_1_CONFIRMED",
                         })],
                     )
@@ -1247,26 +1262,19 @@ async def test_auto_close_three_turn_dialog_writes_workspace_file_and_rejects_po
                         return LLMResponse(
                             raw_text="",
                             tool_calls=[_tc("c-q2", "message_agent", {
-                                "target": "parent", "kind": "conflict",
-                                "continuation_mode": "waiting_after_pass_turn",
+                                "target_session_id": "parent", "kind": "conflict",
                                 "message": "CONFLICT_ROUND_2",
                             })],
                         )
-                    return LLMResponse(
-                        raw_text="",
-                        tool_calls=[_tc("c-pt2", "pass_turn", {"reason": "await decision 2"})],
-                    )
+                    return LLMResponse(raw_text="ROUND_2_AWAITING_IF_REPLIED")
                 if "c-q1" not in by_cid:
                     return LLMResponse(
                         raw_text="",
                         tool_calls=[_tc("c-q1", "message_agent", {
-                            "target": "parent", "kind": "question", "message": "QUESTION_ROUND_1",
+                            "target_session_id": "parent", "kind": "question", "message": "QUESTION_ROUND_1",
                         })],
                     )
-                return LLMResponse(
-                    raw_text="",
-                    tool_calls=[_tc("c-pt1", "pass_turn", {"reason": "await answer 1"})],
-                )
+                return LLMResponse(raw_text="ROUND_1_AWAITING_IF_REPLIED")
 
             return LLMResponse(raw_text="ok")
 
@@ -1306,14 +1314,15 @@ async def test_auto_close_three_turn_dialog_writes_workspace_file_and_rejects_po
 
         assert len(mid_round_statuses) == 2
         for st in mid_round_statuses:
-            assert st["lifecycle"] == "open"
-            assert st["phase_state"] == "waiting_reply"
+            assert st["lifecycle"] == "closed"
+            assert st["rewake_remaining"] == 1
             assert st["auto_close"] is True
         crow = await store._db.fetchone(
-            f"SELECT lifecycle,send_index FROM {store.t.sessions} WHERE session_id=?",
+            f"SELECT lifecycle,send_index,result_route_json FROM {store.t.sessions} WHERE session_id=?",
             (child_sid_box[0],),
         )
         assert crow["lifecycle"] == "closed" and int(crow["send_index"]) == 3
+        assert "rewake_quota" not in json.loads(crow["result_route_json"])
         assert tree_after and tree_after[0]["children"] == []
         assert post_close_err and post_close_err[0].startswith("Error:") and "session_closed" in post_close_err[0]
         report_file = tmp_path / "briefs" / "report.md"

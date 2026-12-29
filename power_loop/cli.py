@@ -124,7 +124,10 @@ def _extract_session_summary(row: dict[str, Any], *, now_ms: int) -> dict[str, A
     lease_until = row.get("owner_lease_until_ms")
     lease_remaining_ms = (int(lease_until) - now_ms) if lease_until is not None else None
     fold_stats = _parse_json_safe(row.get("fold_stats_json"))
-    return {
+    route_obj = _parse_json_safe(row.get("result_route_json"))
+    raw_rq = route_obj.get("rewake_quota") if isinstance(route_obj, dict) else None
+    rewake_remaining = int(raw_rq) if isinstance(raw_rq, int) and not isinstance(raw_rq, bool) and raw_rq > 0 else None
+    summary: dict[str, Any] = {
         "session_id": str(row["session_id"]),
         "root_session_id": str(row["root_session_id"]),
         "parent_session_id": str(row["parent_session_id"]) if row.get("parent_session_id") is not None else None,
@@ -153,6 +156,9 @@ def _extract_session_summary(row: dict[str, Any], *, now_ms: int) -> dict[str, A
         "created_at": int(row.get("created_at") or 0),
         "updated_at": int(row.get("updated_at") or 0),
     }
+    if rewake_remaining is not None:
+        summary["rewake_remaining"] = rewake_remaining
+    return summary
 
 
 async def inspect_store_instance(
@@ -185,7 +191,7 @@ async def inspect_store_instance(
     if session_id is not None:
         row = await db.fetchone(
             f"SELECT session_id, root_session_id, parent_session_id, depth, session_kind, tenant_id, principal_id, "
-            f"descriptor_json, lifecycle, execution_state, send_index, next_seq, last_compact_seq, "
+            f"descriptor_json, result_route_json, lifecycle, execution_state, send_index, next_seq, last_compact_seq, "
             f"owner_epoch, owner_node_id, owner_boot_id, owner_lease_until_ms, pending_count, wake_pending_count, "
             f"cancel_seq, cancel_reason, fold_stats_json, created_at, updated_at "
             f"FROM {t.sessions} WHERE session_id=?",
@@ -197,7 +203,7 @@ async def inspect_store_instance(
 
         children_rows = await db.fetchall(
             f"SELECT session_id, root_session_id, parent_session_id, depth, session_kind, tenant_id, principal_id, "
-            f"descriptor_json, lifecycle, execution_state, send_index, next_seq, last_compact_seq, "
+            f"descriptor_json, result_route_json, lifecycle, execution_state, send_index, next_seq, last_compact_seq, "
             f"owner_epoch, owner_node_id, owner_boot_id, owner_lease_until_ms, pending_count, wake_pending_count, "
             f"cancel_seq, cancel_reason, fold_stats_json, created_at, updated_at "
             f"FROM {t.sessions} WHERE parent_session_id=? ORDER BY created_at ASC, session_id ASC LIMIT ?",
@@ -327,7 +333,7 @@ async def inspect_store_instance(
         f"SELECT session_id, root_session_id, parent_session_id, depth, session_kind, tenant_id, principal_id, "
         f"descriptor_json, lifecycle, execution_state, send_index, next_seq, last_compact_seq, "
         f"owner_epoch, owner_node_id, owner_boot_id, owner_lease_until_ms, pending_count, wake_pending_count, "
-        f"cancel_seq, cancel_reason, fold_stats_json, created_at, updated_at "
+        f"cancel_seq, cancel_reason, result_route_json, fold_stats_json, created_at, updated_at "
         f"FROM {t.sessions} {where_clause}"
         f"ORDER BY root_session_id ASC, depth ASC, created_at ASC, session_id ASC LIMIT ?",
         (max(1, limit),),
@@ -431,9 +437,10 @@ def _format_session_line(s: dict[str, Any]) -> str:
             lease_part = f" owner={s['owner_node_id']}"
     subs_part = f" subs={s['active_subscription_count']}" if s.get("active_subscription_count") else ""
     pend_part = f" pending={s['pending_count']}" if s.get("pending_count") else ""
+    rewake_part = f" rewake={s['rewake_remaining']}" if s.get("rewake_remaining") else ""
     return (
         f"{s['session_id']} [{s['session_kind']}] {s['lifecycle']}/{s['execution_state']} "
-        f"send=#{s['send_index']} epoch={s['owner_epoch']}{lease_part}{pend_part}{subs_part}"
+        f"send=#{s['send_index']} epoch={s['owner_epoch']}{lease_part}{pend_part}{subs_part}{rewake_part}"
     )
 
 

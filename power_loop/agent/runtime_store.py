@@ -79,8 +79,92 @@ _ROUTE_RUNTIME_FLAGS = frozenset({
     "has_children",
     "awaiting_reply_send_index",
     "awaiting_reply_after_seq",
+    "last_outbound_msg_seq",
+    "last_outbound_msg_id",
+    "last_inbound_parent_msg_seq",
+    "rewake_quota",
 })
+_REWAKE_TRACKING_KEYS = (
+    "last_outbound_msg_seq",
+    "last_outbound_msg_id",
+    "last_inbound_parent_msg_seq",
+)
+_REWAKE_ALL_KEYS = (
+    "rewake_quota",
+    "last_outbound_msg_seq",
+    "last_outbound_msg_id",
+    "last_inbound_parent_msg_seq",
+)
+_NOTICE_UNCLOSED_AUTO_CLOSED = (
+    "Child finished turn with an unclosed message_agent; session auto-closed with 1 rewake "
+    "remaining (call message_agent to wake and continue once, or ignore if no reply is needed)."
+)
+_NOTICE_UNCLOSED_OPEN = (
+    "Child finished turn with an unclosed message_agent; session remains open "
+    "(call message_agent to reply and continue, or ignore if no reply is needed)."
+)
+_NOTICE_UNCLOSED_DEFERRED = (
+    "Child finished turn with an unclosed message_agent; auto-close is currently deferred so "
+    "session remains open (call message_agent to reply and continue, or ignore if no reply is needed)."
+)
 _TIMER_INPUT_ID_RE = re.compile(r"^timer-\d+-\d+-\d+$")
+
+
+def _is_parent_agent_message(kind: str | None, item_id: str | None) -> bool:
+    if kind != "user" or not item_id:
+        return False
+    return item_id.startswith("ma_") or item_id.startswith("msg_")
+
+
+def _parse_route_dict(raw_route_json: str | None) -> dict[str, Any] | None:
+    if not raw_route_json:
+        return None
+    try:
+        parsed = json.loads(raw_route_json)
+        return parsed if isinstance(parsed, dict) else None
+    except Exception:
+        return None
+
+
+def _parse_rewake_quota(raw_route_json: str | None) -> int:
+    route = _parse_route_dict(raw_route_json)
+    if not route:
+        return 0
+    val = route.get("rewake_quota")
+    return val if isinstance(val, int) and not isinstance(val, bool) and val > 0 else 0
+
+
+def _has_rewake_or_tracking_keys(raw_route_json: str | None) -> bool:
+    route = _parse_route_dict(raw_route_json)
+    if not route:
+        return False
+    return any(k in route for k in _REWAKE_ALL_KEYS)
+
+
+def _strip_rewake_route_keys(
+    route: dict[str, Any] | None, *, include_quota: bool = True,
+) -> bool:
+    if not isinstance(route, dict):
+        return False
+    keys = _REWAKE_ALL_KEYS if include_quota else _REWAKE_TRACKING_KEYS
+    changed = False
+    for k in keys:
+        if k in route:
+            route.pop(k, None)
+            changed = True
+    return changed
+
+
+def _strip_rewake_route_json(
+    raw_route_json: str | None, *, include_quota: bool = True,
+) -> tuple[str | None, bool]:
+    route = _parse_route_dict(raw_route_json)
+    if route is None:
+        return raw_route_json, False
+    changed = _strip_rewake_route_keys(route, include_quota=include_quota)
+    if not changed:
+        return raw_route_json, False
+    return canonical(route), True
 
 
 def _canonical_base_route(raw_route_json: str | None) -> str | None:
@@ -227,6 +311,7 @@ class ClaimedBatch:
     max_rounds_override: int | None = None
     claimed_at_mono: float | None = None
     descriptor_hash: str = ""
+    absorbed_parent_msg_seq: int = 0
 
 
 def _extract_max_rounds_override(rows) -> int | None:
@@ -266,6 +351,8 @@ class FinalBatch:
     waiting_reason: str | None = None
     event_subscriptions: tuple[dict[str, Any], ...] = ()
     source_meta: dict[str, Any] | None = None
+    unclosed_message_agent: bool = False
+    rewake_remaining: int | str | None = None
 
 
 class _ClaimAllPoison(Exception):
@@ -1291,8 +1378,6 @@ class RuntimeInputStore:
         mark_timers: bool = False,
         mark_children: bool = False,
         timer_armed_send_index: int | None = None,
-        awaiting_reply_send_index: int | None = None,
-        awaiting_reply_after_seq: int | None = None,
     ) -> None:
         """Lazily tag a child agent session's result_route_json once when it acquires async waits.
 
@@ -1323,16 +1408,6 @@ class RuntimeInputStore:
             if p_route.get("timer_armed_send_index") != tsi:
                 p_route["timer_armed_send_index"] = tsi
                 changed = True
-        if awaiting_reply_send_index is not None:
-            si_int = int(awaiting_reply_send_index)
-            if p_route.get("awaiting_reply_send_index") != si_int:
-                p_route["awaiting_reply_send_index"] = si_int
-                changed = True
-            if awaiting_reply_after_seq is not None:
-                seq_int = int(awaiting_reply_after_seq)
-                if p_route.get("awaiting_reply_after_seq") != seq_int:
-                    p_route["awaiting_reply_after_seq"] = seq_int
-                    changed = True
         if changed:
             await tx.execute(
                 f"UPDATE {self.s} SET result_route_json=? WHERE session_id=?",
@@ -1348,9 +1423,8 @@ class RuntimeInputStore:
         route: dict[str, Any],
         send_index: int,
         turn_passed: bool = False,
-        max_absorbed_follow_up_seq: int = 0,
     ) -> bool:
-        """4-condition deadlock-free closure check for child agent ``waiting_continuation``.
+        """3-condition deadlock-free closure check for child agent ``waiting_continuation`` (Design 291).
 
         Pure MVCC snapshot reads only (NEVER ``FOR UPDATE`` on children) to preserve global
         deep-first ``depth DESC, session_id ASC`` lock order.
@@ -1391,15 +1465,6 @@ class RuntimeInputStore:
             if await self.store.has_active_timers_tx(
                 tx, sid, include_periodic=include_periodic,
             ):
-                return True
-
-        # Condition 4 (0 SQL): blocking message_agent in this send with no reply absorbed yet.
-        # Independent of turn_passed so forgetting pass_turn after a blocking question still
-        # suspends cleanly in waiting_continuation instead of prematurely delivering / auto-closing.
-        awaiting_si = route.get("awaiting_reply_send_index")
-        if awaiting_si is not None and int(awaiting_si) == int(send_index):
-            after_seq = int(route.get("awaiting_reply_after_seq") or 0)
-            if int(max_absorbed_follow_up_seq) <= after_seq:
                 return True
 
         return False
@@ -1867,8 +1932,10 @@ class RuntimeInputStore:
         now_sql = self._now_sql()
         diag = await self.db.fetchone(
             "SELECT s.session_id,s.tenant_id,s.principal_id,s.parent_session_id,s.depth,"
+            "s.session_kind,s.result_route_json,"
             f"s.lifecycle,s.pending_count,s.pending_bytes,{now_sql} AS db_now,"
             "q.id AS existing_id,q.request_hash AS existing_hash,"
+            "q.status AS status,q.terminal_status AS terminal_status,"
             "q.result_send_index AS result_send_index,"
             "q.delivered_send_index AS delivered_send_index,q.error_detail AS error_detail "
             f"FROM {self.s} s LEFT JOIN {self.q} q "
@@ -1890,14 +1957,32 @@ class RuntimeInputStore:
             await self._validate_public_reply_route(
                 self.db, target, reply_to_sid, actor, target_row=diag,
             )
-        if diag["lifecycle"] != "open":
-            if diag["lifecycle"] == "suspended":
-                raise RuntimeRequestError("session_suspended")
-            raise RuntimeRequestError("session_closed")
+        # Design 291: idempotency check MUST precede lifecycle errors (closed/suspended)
+        # so network retries of a message that already woke and re-closed the child still succeed.
         if diag["existing_id"] is not None:
             if diag["existing_hash"] != digest:
                 raise RuntimeRequestError("request_conflict")
             return self._receipt(ref, dict(diag)), False
+        if diag["lifecycle"] != "open":
+            if diag["lifecycle"] == "suspended":
+                raise RuntimeRequestError("session_suspended")
+            if diag["lifecycle"] == "closed":
+                can_try_reopen = (
+                    wake_int == 1
+                    and diag["session_kind"] == "agent"
+                    and actor.session_id is not None
+                    and actor.session_id == diag["parent_session_id"]
+                    and _parse_rewake_quota(diag["result_route_json"]) >= 1
+                )
+                if can_try_reopen:
+                    return await self._accept_reopen_closed_child(
+                        target, ref, digest, content, meta, content_bytes,
+                        actor=actor, priority=priority, deadline_ms=deadline_ms,
+                        kind=kind, result_kind=result_kind, wake_int=wake_int,
+                        limit=limit, reply_to_sid=reply_to_sid, reply_rk=reply_rk,
+                        public=public,
+                    )
+            raise RuntimeRequestError("session_closed")
         if deadline_ms is not None and deadline_ms <= int(diag["db_now"]):
             raise RuntimeRequestError("deadline_expired")
         if is_deep_ancestor:
@@ -1999,6 +2084,210 @@ class RuntimeInputStore:
                 raise
             return Receipt(ref, target, ref.message_id, True, "accepted", None, "not_needed"), need_wake
         raise CapacityError()
+
+    async def _accept_reopen_closed_child(
+        self, target, ref, digest, content, meta, content_bytes, *,
+        actor, priority, deadline_ms, kind, result_kind, wake_int, limit,
+        reply_to_sid, reply_rk, public: bool = True,
+    ) -> tuple[Receipt, bool]:
+        """Atomically consume 1 rewake_quota to reopen a soft-closed child agent (Design 291 Stage D).
+
+        Strictly follows Design 217 deep-first lock order: CHILD first, then DIRECT PARENT.
+        """
+        from power_loop.runtime.event_subscriptions import parse_persisted_subscriptions
+
+        now_sql = self._now_sql()
+        max_deadlock_attempts = 4
+        for attempt in range(max_deadlock_attempts):
+            try:
+                async with self.db.transaction() as tx:
+                    # 1. Lock CHILD first (depth = d + 1).
+                    try:
+                        locked = await self.db.dialect.lock_state(tx, self.s, target.session_id)
+                    except ValueError:
+                        raise RuntimeRequestError("not_found") from None
+
+                    # 2. Re-check idempotency under lock before touching quota or lifecycle.
+                    ex = await tx.fetchone(
+                        f"SELECT request_hash,status,terminal_status,result_send_index,"
+                        f"delivered_send_index,error_detail "
+                        f"FROM {self.q} WHERE session_id=? AND item_id=?",
+                        (target.session_id, ref.message_id),
+                    )
+                    if ex is not None:
+                        if ex["request_hash"] != digest:
+                            raise RuntimeRequestError("request_conflict")
+                        return self._receipt(ref, dict(ex)), False
+
+                    # 3. Re-verify tenancy, ancestry, kind, and non-workflow_node under lock.
+                    if (locked["tenant_id"], locked["principal_id"]) != (actor.tenant_id, actor.principal_id):
+                        raise RuntimeRequestError("forbidden")
+                    if (
+                        locked["session_kind"] != "agent"
+                        or actor.session_id is None
+                        or locked["parent_session_id"] != actor.session_id
+                    ):
+                        raise RuntimeRequestError("forbidden")
+                    if public and reply_to_sid is not None:
+                        await self._validate_public_reply_route(
+                            tx, target, reply_to_sid, actor, target_row=locked,
+                        )
+                    eff_desc_raw = locked["next_descriptor_json"] or locked["descriptor_json"]
+                    eff_desc_obj = json.loads(eff_desc_raw)
+                    eff_cfg = dict(eff_desc_obj.get("config") or {}) if isinstance(eff_desc_obj, dict) else {}
+                    if "workflow_node" in eff_cfg:
+                        raise RuntimeRequestError("forbidden")
+
+                    db_now_row = await tx.fetchone(f"SELECT {now_sql} AS db_now")
+                    db_now = int(db_now_row["db_now"]) if db_now_row is not None else now_ms()
+                    if deadline_ms is not None and deadline_ms <= db_now:
+                        raise RuntimeRequestError("deadline_expired")
+
+                    # 4. Concurrent already-open branch: enqueue via standard open rules (never overwrite running!).
+                    if locked["lifecycle"] == "open":
+                        if (
+                            int(locked["pending_count"]) >= limit
+                            or int(locked["pending_bytes"]) + content_bytes > self.inbox_byte_limit
+                        ):
+                            raise CapacityError()
+                        prev_exec = str(locked["execution_state"])
+                        new_ver = int(locked["inbox_version"]) + 1
+                        need_wake = (wake_int == 1 and prev_exec == "idle")
+                        await tx.execute(
+                            f"UPDATE {self.s} SET "
+                            "inbox_version=inbox_version+1,"
+                            "wake_inbox_seq=wake_inbox_seq+?,"
+                            "cancel_by=CASE WHEN execution_state='idle' AND ?=1 THEN NULL ELSE cancel_by END,"
+                            "wake_pending_count=wake_pending_count+?,"
+                            "pending_count=pending_count+1,"
+                            "pending_bytes=pending_bytes+?,"
+                            "execution_state=CASE WHEN execution_state='idle' AND ?=1 THEN 'queued' ELSE execution_state END,"
+                            f"updated_at={now_sql} "
+                            "WHERE session_id=? AND lifecycle='open'",
+                            (wake_int, wake_int, wake_int, content_bytes, wake_int, target.session_id),
+                        )
+                        await tx.execute(
+                            f"INSERT INTO {self.q} ("
+                            "session_id,item_id,inbox_version,kind,priority,wake,status,"
+                            "reply_to_session_id,reply_result_kind,content_json,content_bytes,"
+                            "meta_json,request_hash,result_kind,created_at,expires_at) "
+                            f"VALUES (?,?,?,?,?,?,'pending',?,?,?,?,?,?,?,{now_sql},?)",
+                            (
+                                target.session_id, ref.message_id, new_ver, kind, priority,
+                                wake_int, reply_to_sid, reply_rk, content, content_bytes,
+                                meta, digest, result_kind, deadline_ms,
+                            ),
+                        )
+                        return Receipt(ref, target, ref.message_id, True, "accepted", None, "not_needed"), need_wake
+
+                    if locked["lifecycle"] == "suspended":
+                        raise RuntimeRequestError("session_suspended")
+                    if locked["lifecycle"] != "closed" or locked["execution_state"] != "idle" or wake_int != 1:
+                        raise RuntimeRequestError("session_closed")
+
+                    route = _parse_route_dict(locked["result_route_json"])
+                    quota = route.get("rewake_quota") if route is not None else None
+                    if not (isinstance(quota, int) and not isinstance(quota, bool) and quota >= 1):
+                        raise RuntimeRequestError("session_closed")
+                    if (
+                        int(locked["pending_count"]) >= limit
+                        or int(locked["pending_bytes"]) + content_bytes > self.inbox_byte_limit
+                    ):
+                        raise CapacityError()
+
+                    # 5. Lock DIRECT PARENT second (depth = d < depth(child) — strictly deadlock-free).
+                    try:
+                        parent_locked = await self.db.dialect.lock_state(tx, self.s, str(locked["parent_session_id"]))
+                    except ValueError:
+                        raise RuntimeRequestError("session_closed") from None
+                    if parent_locked["lifecycle"] != "open":
+                        raise RuntimeRequestError("session_closed")
+
+                    # 6. Decrement rewake_quota (delete key when 0).
+                    assert route is not None
+                    new_quota = quota - 1
+                    if new_quota <= 0:
+                        route.pop("rewake_quota", None)
+                    else:
+                        route["rewake_quota"] = new_quota
+                    new_route_json = canonical(route)
+
+                    # 7. Promote next_descriptor_json ?? descriptor_json with lazy TTL pruning
+                    # (never re-merging parentSubs so single-child unsubscribes never resurrect).
+                    raw_subs = eff_cfg.get("event_subscriptions")
+                    if isinstance(raw_subs, list) and raw_subs:
+                        parsed_subs = parse_persisted_subscriptions(raw_subs)
+                        live_subs = [
+                            r.to_dict()
+                            for r in parsed_subs
+                            if r.expires_at_ms is None or db_now < r.expires_at_ms
+                        ]
+                        if live_subs:
+                            eff_cfg["event_subscriptions"] = live_subs
+                        else:
+                            eff_cfg.pop("event_subscriptions", None)
+                    promoted_desc = RuntimeDescriptor(**{**eff_desc_obj, "config": eff_cfg})
+                    promoted_desc_json = canonical(promoted_desc)
+                    promoted_desc_hash = sha256_canonical(promoted_desc)
+
+                    new_ver = int(locked["inbox_version"]) + 1
+                    updated = await tx.execute(
+                        f"UPDATE {self.s} SET "
+                        "lifecycle='open',"
+                        "execution_state='queued',"
+                        "result_route_json=?,"
+                        "descriptor_json=?,"
+                        "descriptor_hash=?,"
+                        "next_descriptor_json=NULL,"
+                        "next_descriptor_hash=NULL,"
+                        "inbox_version=inbox_version+1,"
+                        "wake_inbox_seq=wake_inbox_seq+1,"
+                        "cancel_by=NULL,"
+                        "cancel_reason=NULL,"
+                        "wake_pending_count=wake_pending_count+1,"
+                        "pending_count=pending_count+1,"
+                        "pending_bytes=pending_bytes+?,"
+                        f"updated_at={now_sql} "
+                        "WHERE session_id=? AND lifecycle='closed' AND execution_state='idle'",
+                        (
+                            new_route_json, promoted_desc_json, promoted_desc_hash,
+                            content_bytes, target.session_id,
+                        ),
+                    )
+                    if updated != 1:
+                        raise RuntimeRequestError("session_closed")
+                    await tx.execute(
+                        f"INSERT INTO {self.q} ("
+                        "session_id,item_id,inbox_version,kind,priority,wake,status,"
+                        "reply_to_session_id,reply_result_kind,content_json,content_bytes,"
+                        "meta_json,request_hash,result_kind,created_at,expires_at) "
+                        f"VALUES (?,?,?,?,?,?,'pending',?,?,?,?,?,?,?,{now_sql},?)",
+                        (
+                            target.session_id, ref.message_id, new_ver, kind, priority,
+                            1, reply_to_sid, reply_rk, content, content_bytes,
+                            meta, digest, result_kind, deadline_ms,
+                        ),
+                    )
+                return Receipt(ref, target, ref.message_id, True, "accepted", None, "not_needed"), True
+            except RuntimeRequestError:
+                raise
+            except Exception as exc:
+                if is_duplicate_key_error(exc):
+                    ex = await self.db.fetchone(
+                        f"SELECT request_hash,status,terminal_status,result_send_index,"
+                        f"delivered_send_index,error_detail "
+                        f"FROM {self.q} WHERE session_id=? AND item_id=?",
+                        (target.session_id, ref.message_id),
+                    )
+                    if ex is not None:
+                        if ex["request_hash"] != digest:
+                            raise RuntimeRequestError("request_conflict") from None
+                        return self._receipt(ref, dict(ex)), False
+                if attempt + 1 < max_deadlock_attempts and _is_deadlock(self._dialect, exc):
+                    await asyncio.sleep(0.005 * (attempt + 1))
+                    continue
+                raise
+        raise RuntimeRequestError("session_closed")
 
     async def _accept_existing_tx(
         self, tx, target, ref, digest, content, content_bytes, *,
@@ -2267,6 +2556,11 @@ class RuntimeInputStore:
                         fold_stats_json=srow["fold_stats_json"],
                         max_rounds_override=max_rounds,
                         descriptor_hash=str(srow.get("descriptor_hash") or ""),
+                        absorbed_parent_msg_seq=(
+                            int(user_seq or 0)
+                            if (srow["result_route_json"] and not is_driver and _is_parent_agent_message(kind, ref.message_id))
+                            else 0
+                        ),
                     )
                     if self._on_local_claim is not None:
                         registered_claims = [(target.session_id, batch.owner_epoch)]
@@ -2654,6 +2948,18 @@ class RuntimeInputStore:
                     max_rounds_override=_extract_max_rounds_override(rows),
                     claimed_at_mono=claim_started,
                     descriptor_hash=str(srow.get("descriptor_hash") or ""),
+                    absorbed_parent_msg_seq=(
+                        int(seq)
+                        if (
+                            srow["result_route_json"]
+                            and not is_driver
+                            and any(
+                                _is_parent_agent_message(str(r.get("kind") or ""), str(r.get("item_id") or ""))
+                                for r in rows
+                            )
+                        )
+                        else 0
+                    ),
                 )
                 context["batch"] = batch
                 return batch
@@ -2959,15 +3265,35 @@ class RuntimeInputStore:
                 else db_next_seq
             )
             merged = self.merge_batch(active_rows)
+            # Design 291 Stage B: persist last_inbound_parent_msg_seq inline in existing UPDATE (+0 SQL)
+            has_parent_ma = bool(
+                state["result_route_json"]
+                and any(
+                    _is_parent_agent_message(str(r.get("kind") or ""), str(r.get("item_id") or ""))
+                    for r in active_rows
+                )
+            )
+            updated_route_sql = ""
+            updated_route_params: tuple[Any, ...] = ()
+            if has_parent_ma:
+                cf_route = _parse_route_dict(state["result_route_json"])
+                if cf_route is not None:
+                    prev_in = cf_route.get("last_inbound_parent_msg_seq")
+                    new_in = max(int(prev_in) if isinstance(prev_in, int) else 0, int(seq))
+                    if prev_in != new_in:
+                        cf_route["last_inbound_parent_msg_seq"] = new_in
+                        updated_route_sql = ",result_route_json=?"
+                        updated_route_params = (canonical(cf_route),)
             changed = await tx.execute(
                 f"UPDATE {self.s} SET next_seq=?,"
                 "wake_pending_count=CASE WHEN wake_pending_count>=? THEN wake_pending_count-? ELSE 0 END,"
                 "pending_count=CASE WHEN pending_count>=? THEN pending_count-? ELSE 0 END,"
-                "pending_bytes=CASE WHEN pending_bytes>=? THEN pending_bytes-? ELSE 0 END,"
-                f"updated_at={now_sql} "
+                "pending_bytes=CASE WHEN pending_bytes>=? THEN pending_bytes-? ELSE 0 END"
+                f"{updated_route_sql},updated_at={now_sql} "
                 "WHERE session_id=? AND execution_state='running' AND owner_epoch=?",
                 (
                     seq + 1, w_sub, w_sub, p_sub, p_sub, b_sub, b_sub,
+                    *updated_route_params,
                     batch.target.session_id, batch.owner_epoch,
                 ),
             )
@@ -3174,7 +3500,6 @@ class RuntimeInputStore:
         projection: PendingProjection | None = None,
         rounds: int | None = None,
         turn_passed: bool = False,
-        max_absorbed_follow_up_seq: int = 0,
         _on_committed=None,
     ) -> FinalBatch:
         if consumed is not None:
@@ -3203,7 +3528,6 @@ class RuntimeInputStore:
                         projection=projection,
                         rounds=rounds,
                         turn_passed=turn_passed,
-                        max_absorbed_follow_up_seq=max_absorbed_follow_up_seq,
                         _fold_conflict_out=fold_conflict_out,
                         _undeliverable_out=undeliverable_out,
                         _driver_events_out=driver_events_out,
@@ -3412,7 +3736,6 @@ class RuntimeInputStore:
         projection: PendingProjection | None = None,
         rounds: int | None = None,
         turn_passed: bool = False,
-        max_absorbed_follow_up_seq: int = 0,
         _fold_conflict_out: list[bool] | None = None,
         _undeliverable_out: list[tuple[TargetRef, str, Result, str, str]] | None = None,
         _driver_events_out: list[tuple[str, str, dict[str, Any]]] | None = None,
@@ -3845,7 +4168,7 @@ class RuntimeInputStore:
         # Step 2 (Deep-first lock order): River delivery to parent AFTER child UPDATE (0 final_lock_asc!).
         result_ref, delivery_error = None, None
         activations: list[TargetRef] = []
-        route = batch.result_route
+        route = dict(batch.result_route) if batch.result_route is not None else None
         if route is not None and live_route_json:
             parsed_live = json.loads(live_route_json)
             if isinstance(parsed_live, dict) and isinstance(parsed_live.get("target"), dict):
@@ -4032,7 +4355,6 @@ class RuntimeInputStore:
                     route=route,
                     send_index=int(batch.send_index),
                     turn_passed=turn_passed,
-                    max_absorbed_follow_up_seq=max_absorbed_follow_up_seq,
                 )
             ):
                 awaiting_continuation = True
@@ -4057,7 +4379,8 @@ class RuntimeInputStore:
         # Post-delivery self-timer silent check: if an open child session was woken solely by
         # its own timer(s) after previous task delivery (no deferred parent waiting_continuation)
         # and chose to pass_turn silently with no output, settle quietly without sending an empty
-        # agent_result wake to the parent.
+        # agent_result wake to the parent (preserved unchanged in Design 291 — any alert
+        # message_agent already woke the parent directly).
         if (
             not awaiting_continuation
             and not deferred_waiting_ids
@@ -4090,6 +4413,68 @@ class RuntimeInputStore:
             and deliver_parent_sid is not None
             and deliver_res_kind == "agent_result"
         )
+
+        # Design 291 Stage C: evaluate unclosed child->parent message_agent, clean tracking keys,
+        # and prepare normative AGENT_RESULT notice + rewake_quota (+0 SQL on normal sends).
+        route_dirty = False
+        unclosed_message_agent = False
+        rewake_remaining: int | str | None = None
+        unclosed_notice: str | None = None
+        if isinstance(route, dict) and not is_driver:
+            raw_last_out = route.get("last_outbound_msg_seq")
+            last_out = (
+                raw_last_out
+                if isinstance(raw_last_out, int) and not isinstance(raw_last_out, bool)
+                else None
+            )
+            raw_last_in = route.get("last_inbound_parent_msg_seq")
+            persisted_in = (
+                raw_last_in
+                if isinstance(raw_last_in, int) and not isinstance(raw_last_in, bool)
+                else 0
+            )
+            last_in = max(persisted_in, int(batch.absorbed_parent_msg_seq or 0))
+            if awaiting_continuation:
+                if last_in > persisted_in:
+                    route["last_inbound_parent_msg_seq"] = last_in
+                    route_dirty = True
+            else:
+                if (
+                    effective_status == "completed"
+                    and not cancel_raced
+                    and not closed_raced
+                    and last_out is not None
+                    and last_in <= last_out
+                ):
+                    if next_state == "queued":
+                        queued_parent_reply = await tx.fetchone(
+                            f"SELECT 1 AS present FROM {self.q} "
+                            "WHERE session_id=? AND status='pending' AND kind='user' "
+                            "AND (item_id LIKE 'ma!_%' ESCAPE '!' OR item_id LIKE 'msg!_%' ESCAPE '!') "
+                            "LIMIT 1",
+                            (sid,),
+                        )
+                        unclosed_message_agent = queued_parent_reply is None
+                    else:
+                        unclosed_message_agent = True
+                if _strip_rewake_route_keys(
+                    route, include_quota=(effective_status == "cancelled"),
+                ):
+                    route_dirty = True
+                if (
+                    unclosed_message_agent
+                    and deliver_parent_sid is not None
+                    and deliver_res_kind == "agent_result"
+                ):
+                    if will_auto_close:
+                        rewake_remaining = 1
+                        unclosed_notice = _NOTICE_UNCLOSED_AUTO_CLOSED
+                    elif not is_auto_close:
+                        rewake_remaining = "unlimited"
+                        unclosed_notice = _NOTICE_UNCLOSED_OPEN
+                    else:
+                        rewake_remaining = 1
+                        unclosed_notice = _NOTICE_UNCLOSED_DEFERRED
 
         # B4: Auto-cancel any lingering in-task armed/firing timers on a child agent session when
         # it delivers its final terminal agent_result (or terminates abnormally), preventing ghost
@@ -4156,31 +4541,54 @@ class RuntimeInputStore:
                 verify_source_item_id=verify_source_item_id,
                 note=_delivery_note,
                 auto_closed=will_auto_close,
+                unclosed_message_agent=unclosed_message_agent,
+                rewake_remaining=rewake_remaining,
+                unclosed_notice=unclosed_notice,
                 _driver_events_out=_driver_events_out,
             )
             if will_auto_close and result_ref is not None and delivery_error is None:
-                ac_updated = await tx.execute(
-                    f"UPDATE {self.s} SET lifecycle='closed',updated_at={now_sql} "
-                    "WHERE session_id=? AND lifecycle='open' AND execution_state='idle' "
-                    "AND pending_count=0 AND wake_pending_count=0",
-                    (sid,),
-                )
+                if isinstance(route, dict):
+                    if unclosed_message_agent:
+                        route["rewake_quota"] = 1
+                        route_dirty = True
+                    elif "rewake_quota" in route:
+                        route.pop("rewake_quota", None)
+                        route_dirty = True
+                if route_dirty and isinstance(route, dict):
+                    ac_updated = await tx.execute(
+                        f"UPDATE {self.s} SET lifecycle='closed',result_route_json=?,updated_at={now_sql} "
+                        "WHERE session_id=? AND lifecycle='open' AND execution_state='idle' "
+                        "AND pending_count=0 AND wake_pending_count=0",
+                        (canonical(route), sid),
+                    )
+                    route_dirty = False
+                else:
+                    ac_updated = await tx.execute(
+                        f"UPDATE {self.s} SET lifecycle='closed',updated_at={now_sql} "
+                        "WHERE session_id=? AND lifecycle='open' AND execution_state='idle' "
+                        "AND pending_count=0 AND wake_pending_count=0",
+                        (sid,),
+                    )
                 if ac_updated != 1:
                     raise RuntimeError(
                         f"auto_close invariant violated for {sid} (updated={ac_updated})"
                     )
                 did_auto_close = True
-            if delivery_error is not None and _undeliverable_out is not None:
-                actual_parent_sid = (
-                    result_ref.session_id if result_ref is not None else deliver_parent_sid
-                )
-                _undeliverable_out.append((
-                    batch.target,
-                    actual_parent_sid,
-                    replace(route_result, result_delivery_error=delivery_error),
-                    deliver_res_kind,
-                    delivery_error,
-                ))
+            if delivery_error is not None:
+                rewake_remaining = None
+                if isinstance(route, dict) and _strip_rewake_route_keys(route, include_quota=True):
+                    route_dirty = True
+                if _undeliverable_out is not None:
+                    actual_parent_sid = (
+                        result_ref.session_id if result_ref is not None else deliver_parent_sid
+                    )
+                    _undeliverable_out.append((
+                        batch.target,
+                        actual_parent_sid,
+                        replace(route_result, result_delivery_error=delivery_error),
+                        deliver_res_kind,
+                        delivery_error,
+                    ))
         elif is_human_direct_leaf_chat and not closed_raced:
             if live_root_session_id is None:
                 rrow = await tx.fetchone(
@@ -4205,6 +4613,13 @@ class RuntimeInputStore:
                     item_id=notice_id,
                     body=notice_body,
                 )
+
+        if route_dirty and isinstance(route, dict):
+            await tx.execute(
+                f"UPDATE {self.s} SET result_route_json=? WHERE session_id=?",
+                (canonical(route), sid),
+            )
+            route_dirty = False
 
         # Step 3: Assistant message write / meta stamp (skipped when already written cleanly by sink!)
         result_meta = {
@@ -4446,8 +4861,6 @@ class RuntimeInputStore:
         if awaiting_continuation:
             if turn_passed:
                 waiting_reason = "pass_turn_waiting"
-            elif isinstance(route, dict) and route.get("awaiting_reply_send_index") == int(batch.send_index):
-                waiting_reason = "awaiting_parent_reply"
             elif isinstance(route, dict) and route.get("has_children"):
                 waiting_reason = "waiting_children"
             elif isinstance(route, dict) and route.get("has_timers"):
@@ -4464,6 +4877,8 @@ class RuntimeInputStore:
             waiting_reason=waiting_reason,
             event_subscriptions=fb_subs,
             source_meta=fb_meta,
+            unclosed_message_agent=unclosed_message_agent,
+            rewake_remaining=(rewake_remaining if unclosed_message_agent else None),
         )
 
     @staticmethod
@@ -4742,6 +5157,9 @@ class RuntimeInputStore:
         verify_source_item_id: str | None = None,
         note: str | None = None,
         auto_closed: bool = False,
+        unclosed_message_agent: bool = False,
+        rewake_remaining: int | str | None = None,
+        unclosed_notice: str | None = None,
         _driver_events_out: list[tuple[str, str, dict[str, Any]]] | None = None,
     ) -> tuple[InputRef | None, str | None]:
         """Same-tx non-cascading River delivery (parent lifecycle IN ('open','suspended'))."""
@@ -4768,6 +5186,12 @@ class RuntimeInputStore:
             body["note"] = note
         if auto_closed:
             body["auto_closed"] = True
+        if unclosed_message_agent and result_kind == "agent_result":
+            body["unclosed_message_agent"] = True
+            if rewake_remaining is not None:
+                body["rewake_remaining"] = rewake_remaining
+            if unclosed_notice:
+                body["notice"] = unclosed_notice
         content = canonical(body)
         meta = canonical({"accepted_protocol": PROTOCOL_VERSION})
         content_bytes = len(content.encode()) + len(meta.encode())
@@ -5597,7 +6021,7 @@ class RuntimeInputStore:
                     )
 
                 qrows = await tx.fetchall(
-                    f"SELECT item_id,reply_to_session_id,reply_result_kind,meta_json FROM {self.q} "
+                    f"SELECT item_id,kind,delivered_seq,reply_to_session_id,reply_result_kind,meta_json FROM {self.q} "
                     "WHERE session_id=? AND delivered_send_index=? AND status='delivered' ORDER BY id ASC",
                     (sid, cur_send_index),
                 )
@@ -5683,6 +6107,18 @@ class RuntimeInputStore:
             ),
             reclaimed_next_round_index=next_round_idx,
             reclaimed_pending_tool_seq=reclaimed_pending_tool_seq,
+            absorbed_parent_msg_seq=(
+                max(
+                    (
+                        int(r["delivered_seq"] or 0)
+                        for r in qrows
+                        if _is_parent_agent_message(str(r.get("kind") or ""), str(r.get("item_id") or ""))
+                    ),
+                    default=0,
+                )
+                if srow["result_route_json"]
+                else 0
+            ),
             max_rounds_override=_extract_max_rounds_override(qrows),
             descriptor_hash=str(srow.get("descriptor_hash") or ""),
         )
@@ -6240,12 +6676,18 @@ class RuntimeInputStore:
                     if own_state["lifecycle"] == "open" and int(own_state["wake_pending_count"]) > 0
                     else "idle"
                 )
+                rec_route_json, rec_route_changed = _strip_rewake_route_json(
+                    own_state.get("result_route_json"),
+                    include_quota=(terminal == "cancelled"),
+                )
+                rec_route_sql = ",result_route_json=?" if rec_route_changed else ""
+                rec_route_params = (rec_route_json,) if rec_route_changed else ()
                 changed = await tx.execute(
                     f"UPDATE {self.s} SET execution_state=?,owner_node_id=NULL,owner_boot_id=NULL,"
                     "owner_lease_until_ms=NULL,pending_tool_seq=NULL,ready_item_json=NULL,"
-                    f"cancel_by=NULL,cancel_reason=NULL,updated_at={now_sql} "
+                    f"cancel_by=NULL,cancel_reason=NULL{rec_route_sql},updated_at={now_sql} "
                     "WHERE session_id=? AND execution_state='running' AND owner_epoch=?",
-                    (next_state, sid, epoch),
+                    (next_state, *rec_route_params, sid, epoch),
                 )
                 if changed != 1:
                     raise SessionLeaseLost(sid)
@@ -6387,8 +6829,9 @@ class RuntimeInputStore:
         self, tx, *, session_id: str, root_session_id: str, target_depth: int,
         only_linked: bool = True, include_independent_drivers: bool = False,
         include_waiting_and_timers: bool = True,
+        include_closed_revivable: bool = False,
     ) -> list[tuple[str, int, bool]]:
-        """Bounded active/waiting/timer-bearing subtree scan (covers idle waiting_continuation & timers)."""
+        """Bounded active/waiting/timer-bearing/revivable-closed subtree scan."""
         if include_waiting_and_timers:
             timer_prefix_r = self.store._timer_key_prefix_sql(alias="r")
             timer_status_r = self.store._timer_json_field("status", alias="r")
@@ -6413,12 +6856,30 @@ class RuntimeInputStore:
             )
         else:
             state_filter = "AND execution_state IN ('queued','running')"
+        if include_closed_revivable:
+            where_clause = (
+                f"WHERE root_session_id=? AND ("
+                f"(lifecycle IN ('open','suspended') {state_filter}) "
+                f"OR (lifecycle='closed' AND session_kind='agent' AND ("
+                f"result_route_json LIKE '%rewake_quota%' "
+                f"OR result_route_json LIKE '%last_outbound_msg_%' "
+                f"OR result_route_json LIKE '%last_inbound_parent_msg_seq%'))"
+                f")"
+            )
+        else:
+            where_clause = f"WHERE root_session_id=? AND lifecycle IN ('open','suspended') {state_filter}"
         active_rows = await tx.fetchall(
             "SELECT session_id,parent_session_id,depth,send_index,ready_item_json,"
-            f"cancel_propagation,session_kind FROM {self.s} "
-            f"WHERE root_session_id=? AND lifecycle IN ('open','suspended') {state_filter}",
+            f"cancel_propagation,session_kind,lifecycle,result_route_json FROM {self.s} "
+            f"{where_clause}",
             (root_session_id,),
         )
+        if include_closed_revivable:
+            active_rows = [
+                r for r in active_rows
+                if r["lifecycle"] in ("open", "suspended")
+                or _has_rewake_or_tracking_keys(r.get("result_route_json"))
+            ]
         if session_id == root_session_id and not only_linked:
             return [
                 (
@@ -6472,10 +6933,10 @@ class RuntimeInputStore:
 
     async def _collect_open_descendants_bfs(
         self, tx, *, session_id: str, only_linked: bool = False,
+        include_closed_revivable: bool = False,
     ) -> list[tuple[str, int, bool]]:
-        """Level-by-level BFS over ``idx_sessions_parent`` collecting ALL open/suspended descendants
-        (traversing through already-closed intermediate nodes so deeper open descendants and their
-        timers are never missed)."""
+        """Level-by-level BFS over ``idx_sessions_parent`` collecting ALL open/suspended (and
+        optionally closed revivable) descendants (traversing through already-closed intermediates)."""
         frontier: list[str] = [session_id]
         visited: set[str] = {session_id}
         result: list[tuple[str, int, bool]] = []
@@ -6485,7 +6946,8 @@ class RuntimeInputStore:
                 break
             ph = ",".join("?" for _ in frontier)
             rows = await tx.fetchall(
-                "SELECT session_id,depth,lifecycle,send_index,ready_item_json,cancel_propagation "
+                "SELECT session_id,depth,lifecycle,send_index,ready_item_json,"
+                f"cancel_propagation,result_route_json "
                 f"FROM {self.s} WHERE parent_session_id IN ({ph})",
                 tuple(frontier),
             )
@@ -6498,7 +6960,11 @@ class RuntimeInputStore:
                     continue
                 visited.add(cid)
                 next_frontier.append(cid)
-                if r["lifecycle"] in ("open", "suspended"):
+                if r["lifecycle"] in ("open", "suspended") or (
+                    include_closed_revivable
+                    and r["lifecycle"] == "closed"
+                    and _has_rewake_or_tracking_keys(r.get("result_route_json"))
+                ):
                     result.append((
                         cid,
                         int(r["depth"]),
@@ -6547,6 +7013,7 @@ class RuntimeInputStore:
                             target_depth=int(session["depth"]),
                             only_linked=only_linked,
                             include_independent_drivers=True,
+                            include_closed_revivable=True,
                         )
                         for d_sid, d_val, _d_pre in active_desc:
                             expected_depth[d_sid] = d_val
@@ -6609,15 +7076,20 @@ class RuntimeInputStore:
                             target_depth=int(state["depth"]),
                             only_linked=only_linked,
                             include_independent_drivers=True,
+                            include_closed_revivable=True,
                         )
                         recheck_ids = {d_sid for d_sid, _, _ in recheck}
                         if recheck_ids != set(locked_desc.keys()):
                             raise _SubtreeChangedRetry()
                         for d_sid, drow in locked_desc.items():
+                            is_rev_closed = (
+                                drow["lifecycle"] == "closed"
+                                and _has_rewake_or_tracking_keys(drow.get("result_route_json"))
+                            )
                             if (
                                 str(drow["root_session_id"]) != str(state["root_session_id"])
                                 or int(drow["depth"]) != expected_depth[d_sid]
-                                or drow["lifecycle"] not in ("open", "suspended")
+                                or (drow["lifecycle"] not in ("open", "suspended") and not is_rev_closed)
                             ):
                                 raise _SubtreeChangedRetry()
                             if int(drow["send_index"]) == 0 and bool(drow["ready_item_json"]):
@@ -7066,10 +7538,15 @@ class RuntimeInputStore:
                     _driver_events_out=_driver_events_out,
                 )
 
+        cancel_route_json, cancel_route_changed = _strip_rewake_route_json(
+            state.get("result_route_json"), include_quota=True,
+        )
         if state["execution_state"] == "queued" or changed > 0:
             # Deduct ONLY the pending rows actually voided in this step relative to the live locked
             # sessions row (never subtracting waiting_continuation or prestaged rows from pending_count),
             # preserving any wake=0 receipts delivered by deeper descendants earlier in the same tx.
+            c_route_sql = ",result_route_json=?" if cancel_route_changed else ""
+            c_route_params = (cancel_route_json,) if cancel_route_changed else ()
             await tx.execute(
                 f"UPDATE {self.s} SET "
                 "execution_state=CASE WHEN lifecycle='open' AND (wake_pending_count-?)>0 "
@@ -7078,15 +7555,22 @@ class RuntimeInputStore:
                 "wake_pending_count=CASE WHEN wake_pending_count>=? THEN wake_pending_count-? ELSE 0 END,"
                 "pending_count=CASE WHEN pending_count>=? THEN pending_count-? ELSE 0 END,"
                 "pending_bytes=CASE WHEN pending_bytes>=? THEN pending_bytes-? ELSE 0 END,"
-                f"ready_item_json=NULL,updated_at={now_sql} "
+                f"ready_item_json=NULL{c_route_sql},updated_at={now_sql} "
                 "WHERE session_id=? AND execution_state IN ('idle','queued')",
                 (
                     voided_wake, cancel_by, reason,
                     voided_wake, voided_wake,
                     voided_pending, voided_pending,
                     voided_bytes, voided_bytes,
+                    *c_route_params,
                     sid,
                 ),
+            )
+        elif cancel_route_changed:
+            await tx.execute(
+                f"UPDATE {self.s} SET result_route_json=?,updated_at={now_sql} "
+                "WHERE session_id=?",
+                (cancel_route_json, sid),
             )
         return Receipt(
             None, target, None, False,
@@ -7672,7 +8156,16 @@ class RuntimeInputStore:
         async with self.db.transaction() as tx:
             state = await self.db.dialect.lock_state(tx, self.s, target.session_id)
             await self._authorize_known(tx, target, actor, state)
+            cl_route_json, cl_route_changed = _strip_rewake_route_json(
+                state.get("result_route_json"), include_quota=True,
+            )
             if state["lifecycle"] == "closed":
+                if cl_route_changed:
+                    await tx.execute(
+                        f"UPDATE {self.s} SET result_route_json=?,updated_at={now_sql} "
+                        "WHERE session_id=? AND lifecycle='closed'",
+                        (cl_route_json, target.session_id),
+                    )
                 return
             if state["execution_state"] != "idle" or int(state["wake_pending_count"]) > 0:
                 raise SessionBusy(target.session_id)
@@ -7691,10 +8184,13 @@ class RuntimeInputStore:
             )
             if linked_child is not None:
                 raise SessionBusy(target.session_id)
+            cl_route_sql = ",result_route_json=?" if cl_route_changed else ""
+            cl_route_params = (cl_route_json,) if cl_route_changed else ()
             await tx.execute(
-                f"UPDATE {self.s} SET lifecycle='closed',pending_count=0,pending_bytes=0,"
-                f"updated_at={now_sql} WHERE session_id=? AND lifecycle IN ('open','suspended','closing')",
-                (target.session_id,),
+                f"UPDATE {self.s} SET lifecycle='closed',pending_count=0,pending_bytes=0"
+                f"{cl_route_sql},updated_at={now_sql} "
+                "WHERE session_id=? AND lifecycle IN ('open','suspended','closing')",
+                (*cl_route_params, target.session_id),
             )
             if int(state["pending_count"]) > 0:
                 await tx.execute(
@@ -7716,6 +8212,7 @@ class RuntimeInputStore:
         subtree: str = "none",
         reason: str | None = None,
         close_descendants: bool = False,
+        preserve_target_rewake_quota: bool = False,
         _with_effects: bool = False,
     ):
         """Unified session lifecycle state machine ('open' | 'suspended' | 'closed').
@@ -7834,6 +8331,7 @@ class RuntimeInputStore:
                                 tx,
                                 session_id=sid,
                                 only_linked=(subtree == "linked"),
+                                include_closed_revivable=True,
                             )
                         else:
                             active_desc = await self._collect_active_descendants(
@@ -7843,6 +8341,7 @@ class RuntimeInputStore:
                                 target_depth=target_depth_snap,
                                 only_linked=(subtree == "linked"),
                                 include_waiting_and_timers=(lifecycle != "suspended"),
+                                include_closed_revivable=(lifecycle == "closed"),
                             )
                         for d_sid, d_val, _d_pre in active_desc:
                             expected_depth[d_sid] = d_val
@@ -7861,7 +8360,7 @@ class RuntimeInputStore:
                         lrows = await tx.fetchall(
                             f"SELECT session_id,parent_session_id,root_session_id,depth,"
                             f"lifecycle,session_kind,execution_state,send_index,"
-                            f"ready_item_json,cancel_propagation "
+                            f"ready_item_json,cancel_propagation,result_route_json "
                             f"FROM {self.s} WHERE session_id IN ({ph}) "
                             f"ORDER BY session_id ASC{lock_suffix}",
                             tuple(lvl_ids),
@@ -7873,6 +8372,21 @@ class RuntimeInputStore:
                     locked = await self.db.dialect.lock_state(tx, self.s, sid)
                     if locked["lifecycle"] in ("closing", "closed") and lifecycle != "closed":
                         raise RuntimeRequestError("session_closed")
+                    if preserve_target_rewake_quota and locked["lifecycle"] != "closed":
+                        # Post-final auto_close descendant sweep raced with a fast parent reopen!
+                        # Abort cleanly without mutating target or descendants.
+                        status_obj = Status(
+                            None, target, cast(ExecutionState, str(locked["execution_state"])),
+                            None, None,
+                            int(locked["send_index"]) or None, False, None, False,
+                            locked["cancel_reason"],
+                            None, None, None, None,
+                            lifecycle=cast(Lifecycle, str(locked["lifecycle"])),
+                            need_wake=False,
+                            stopped_descendant_ids=(),
+                            voided_pending_inputs=0,
+                        )
+                        return (status_obj, {}, []) if _with_effects else status_obj
 
                     # Step C (Verify under locks): check target topology, re-scan descendants,
                     # and verify EVERY locked candidate still matches live topology.
@@ -7889,6 +8403,7 @@ class RuntimeInputStore:
                                 tx,
                                 session_id=sid,
                                 only_linked=(subtree == "linked"),
+                                include_closed_revivable=True,
                             )
                         else:
                             recheck = await self._collect_active_descendants(
@@ -7898,15 +8413,21 @@ class RuntimeInputStore:
                                 target_depth=int(locked["depth"]),
                                 only_linked=(subtree == "linked"),
                                 include_waiting_and_timers=(lifecycle != "suspended"),
+                                include_closed_revivable=(lifecycle == "closed"),
                             )
                         recheck_ids = {d_sid for d_sid, _, _ in recheck}
                         if recheck_ids != set(locked_desc.keys()):
                             raise _SubtreeChangedRetry()
                         for d_sid, drow in locked_desc.items():
+                            is_rev_closed = (
+                                lifecycle == "closed"
+                                and drow["lifecycle"] == "closed"
+                                and _has_rewake_or_tracking_keys(drow.get("result_route_json"))
+                            )
                             if (
                                 str(drow["root_session_id"]) != str(locked["root_session_id"])
                                 or int(drow["depth"]) != expected_depth[d_sid]
-                                or drow["lifecycle"] not in ("open", "suspended")
+                                or (drow["lifecycle"] not in ("open", "suspended") and not is_rev_closed)
                             ):
                                 raise _SubtreeChangedRetry()
                             if int(drow["send_index"]) == 0 and bool(drow["ready_item_json"]):
@@ -7948,6 +8469,18 @@ class RuntimeInputStore:
                                 "AND execution_state IN ('queued','running')",
                                 (eff_reason, *lvl_ids, str(locked["root_session_id"])),
                             )
+                        if lifecycle == "closed":
+                            for d_sid in lvl_ids:
+                                d_new_r, d_r_chg = _strip_rewake_route_json(
+                                    locked_desc[d_sid].get("result_route_json"),
+                                    include_quota=True,
+                                )
+                                if d_r_chg:
+                                    await tx.execute(
+                                        f"UPDATE {self.s} SET result_route_json=?,updated_at={now_sql} "
+                                        "WHERE session_id=?",
+                                        (d_new_r, d_sid),
+                                    )
 
                     if lifecycle == "suspended":
                         if inflight == "abort":
@@ -7970,24 +8503,32 @@ class RuntimeInputStore:
                                 (sid,),
                             )
                     else:
-                        # lifecycle == 'closed': soft-close, NEVER delete sessions row
+                        # lifecycle == 'closed': soft-close, NEVER delete sessions row.
+                        # Strip rewake_quota & tracking keys unless preserve_target_rewake_quota=True
+                        # (passed ONLY by runtime_worker's post-final auto_close descendant sweep).
+                        sl_route_json, sl_route_changed = _strip_rewake_route_json(
+                            locked.get("result_route_json"),
+                            include_quota=(not preserve_target_rewake_quota),
+                        )
+                        sl_route_sql = ",result_route_json=?" if sl_route_changed else ""
+                        sl_route_params = (sl_route_json,) if sl_route_changed else ()
                         if inflight == "abort":
                             await tx.execute(
                                 f"UPDATE {self.s} SET lifecycle='closed',"
                                 "cancel_seq=cancel_seq+1,cancel_by='removed',cancel_reason=?,"
                                 "execution_state=CASE WHEN execution_state='queued' THEN 'idle' ELSE execution_state END,"
-                                "wake_pending_count=0,pending_count=0,pending_bytes=0,ready_item_json=NULL,"
+                                f"wake_pending_count=0,pending_count=0,pending_bytes=0,ready_item_json=NULL{sl_route_sql},"
                                 f"updated_at={now_sql} WHERE session_id=?",
-                                (eff_reason, sid),
+                                (eff_reason, *sl_route_params, sid),
                             )
                             stopped_map[sid] = "removed"
                         else:
                             await tx.execute(
                                 f"UPDATE {self.s} SET lifecycle='closed',"
                                 "execution_state=CASE WHEN execution_state='queued' THEN 'idle' ELSE execution_state END,"
-                                "wake_pending_count=0,pending_count=0,pending_bytes=0,ready_item_json=NULL,"
+                                f"wake_pending_count=0,pending_count=0,pending_bytes=0,ready_item_json=NULL{sl_route_sql},"
                                 f"updated_at={now_sql} WHERE session_id=?",
-                                (sid,),
+                                (*sl_route_params, sid),
                             )
 
                     if descendants:

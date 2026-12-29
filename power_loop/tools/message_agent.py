@@ -1,14 +1,13 @@
-"""Symmetric bidirectional cross-agent communication tool ``message_agent`` (Design 276)."""
+"""Symmetric bidirectional cross-agent communication tool ``message_agent`` (Design 276 / Design 291)."""
 from __future__ import annotations
 
 import json
 from dataclasses import replace
-from typing import Any, cast
+from typing import Any
 
 from power_loop.contracts.tools import ToolDefinition
 from power_loop.core.agent_context import get_current_loop
 from power_loop.runtime.agent_messaging import (
-    VALID_CONTINUATION_MODES,
     VALID_DELIVERY_MODES,
     VALID_MESSAGE_KINDS,
     AgentMessagePolicy,
@@ -21,27 +20,32 @@ MESSAGE_AGENT_DEFINITION = ToolDefinition(
     pricing=Free("composite"),
     name="message_agent",
     description=(
-        "Bidirectional messaging between a parent agent and direct child sessions "
+        "Non-blocking bidirectional messaging between a parent agent and direct child sessions "
         "(never for human chat — use send_message for humans).\n"
-        "- target: \"parent\" (child -> parent) or exact \"<child_session_id>\" (parent -> child).\n"
-        "- delivery: \"follow_up\" (default; wakes idle target, queues without breaking an active "
-        "tool batch) or \"steer\" (urgent mid-flight redirect between tools in a running batch). "
-        "For hard stop/close, parent uses spawn_agent(action=\"cancel\"|\"close\").\n"
-        "- Child -> parent: question/conflict/missing_context auto-defaults to "
-        "continuation_mode=\"waiting_after_pass_turn\" — call pass_turn next to wait safely "
-        "without closing.\n"
-        "- Incoming format: \"[SYSTEM · AGENT_MESSAGE · 子 Agent 向上级发来消息]\" "
-        "(reply to from_session_id) or \"[SYSTEM · AGENT_MESSAGE · 上级 Agent 发来回复/指令]\"."
+        "- target_session_id: \"parent\" (child -> parent) or exact \"<child_session_id>\" "
+        "(parent -> child; alias 'target' accepted).\n"
+        "- delivery: \"follow_up\" (default; wakes idle target, queues politely without breaking an "
+        "active tool batch) or \"steer\" (urgent redirect between tools). For hard stop/close, use "
+        "spawn_agent(action=\"cancel\"|\"close\").\n"
+        "- Non-blocking: never suspends your loop. An auto_close=true child with an unclosed "
+        "child->parent message still auto-closes cleanly while retaining 1 automatic rewake quota "
+        "for a parent reply.\n"
+        "- Format: \"[SYSTEM · AGENT_MESSAGE · 子 Agent 向上级发来消息]\" (reply to from_session_id) "
+        "or \"[SYSTEM · AGENT_MESSAGE · 上级 Agent 发来回复/指令]\"."
     ),
     input_schema={
         "type": "object",
         "properties": {
-            "target": {
+            "target_session_id": {
                 "type": "string",
                 "description": (
                     "'parent' (child -> parent) or exact direct child '<child_session_id>' "
-                    "(parent -> child; exact session_id required, aliases not accepted)."
+                    "(parent -> child; exact session_id required)."
                 ),
+            },
+            "target": {
+                "type": "string",
+                "description": "Backward-compatible alias for target_session_id.",
             },
             "message": {
                 "type": "string",
@@ -62,19 +66,8 @@ MESSAGE_AGENT_DEFINITION = ToolDefinition(
                 "type": "string",
                 "enum": list(VALID_MESSAGE_KINDS),
                 "description": (
-                    "Message intent: question | conflict | missing_context | heads_up | "
-                    "progress | reply | instruction (defaults to 'question' for target='parent', "
-                    "'reply' for target='<child_session_id>')."
-                ),
-            },
-            "continuation_mode": {
-                "type": "string",
-                "enum": list(VALID_CONTINUATION_MODES),
-                "description": (
-                    "Child -> parent only: 'waiting_after_pass_turn' (blocking — call pass_turn next "
-                    "to suspend and await reply without finishing or triggering auto_close; auto-default "
-                    "for question/conflict/missing_context when default_if_continuing is omitted) or "
-                    "'continuing' (non-blocking — keep working without pass_turn)."
+                    "Optional display intent metadata: question | conflict | missing_context | "
+                    "heads_up | progress | reply | instruction (does not affect suspension or blocking)."
                 ),
             },
             "context": {
@@ -86,18 +79,14 @@ MESSAGE_AGENT_DEFINITION = ToolDefinition(
                 "items": {"type": "string"},
                 "description": "Optional candidate choices when asking a decision question.",
             },
-            "default_if_continuing": {
-                "type": "string",
-                "description": "Optional default plan you will follow if continuation_mode='continuing'.",
-            },
             "note": {
                 "type": "string",
                 "description": "Concise memo retained after context projection.",
             },
         },
-        "required": ["target", "message"],
+        "required": ["message"],
     },
-    required_params=("target", "message"),
+    required_params=("message",),
 )
 
 
@@ -127,14 +116,13 @@ async def _handle_message_agent(
     try:
         out = await send_agent_message(
             loop,
-            target=cast(str, kwargs.get("target")),
-            message=cast(str, kwargs.get("message")),
+            target_session_id=kwargs.get("target_session_id"),
+            target=kwargs.get("target"),
+            message=kwargs.get("message"),
             delivery=clean_delivery,
             kind=kwargs.get("kind"),
-            continuation_mode=kwargs.get("continuation_mode"),
             context=kwargs.get("context"),
             options=kwargs.get("options"),
-            default_if_continuing=kwargs.get("default_if_continuing"),
             note=note or None,
             policy=_policy,
             parent_wake_hook=_parent_wake_hook,

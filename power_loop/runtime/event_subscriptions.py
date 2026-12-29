@@ -1714,6 +1714,39 @@ class _ScannedSubtree:
     all_parent_sids_for_check: set[str]
 
 
+def _is_closed_revivable_agent(row: Mapping[str, Any]) -> bool:
+    if row.get("lifecycle") != "closed" or row.get("session_kind") != "agent":
+        return False
+    raw_route = row.get("result_route_json")
+    if not raw_route:
+        return False
+    try:
+        parsed = json.loads(raw_route) if isinstance(raw_route, str) else raw_route
+        if not isinstance(parsed, dict):
+            return False
+        rq = parsed.get("rewake_quota")
+        return isinstance(rq, int) and not isinstance(rq, bool) and rq >= 1
+    except Exception:
+        return False
+
+
+def _enforce_subscription_quotas_silently(
+    records: Sequence[EventSubscriptionRecord],
+) -> list[EventSubscriptionRecord]:
+    """Enforce per-subscriber (8) and per-session (24) caps silently without raising."""
+    per_sub: dict[str, int] = {}
+    kept: list[EventSubscriptionRecord] = []
+    for r in records:
+        if len(kept) >= MAX_TOTAL_SUBSCRIPTIONS_PER_SESSION:
+            break
+        cnt = per_sub.get(r.subscriber_session_id, 0)
+        if cnt >= MAX_SUBSCRIPTIONS_PER_SUBSCRIBER:
+            continue
+        per_sub[r.subscriber_session_id] = cnt + 1
+        kept.append(r)
+    return kept
+
+
 async def _scan_subtree_tx(
     tx,
     port,
@@ -1722,6 +1755,7 @@ async def _scan_subtree_tx(
     tenant_id: str,
     principal_id: str,
     include_roots_in_all: bool = True,
+    include_closed_revivable: bool = False,
     max_open_nodes: int = _MAX_OPEN_SUBTREE_NODES,
     max_scan_nodes: int = _MAX_SCAN_NODES,
 ) -> _ScannedSubtree:
@@ -1740,14 +1774,14 @@ async def _scan_subtree_tx(
             ph = ",".join("?" for _ in chunk)
             if first_hop:
                 chunk_rows = await tx.fetchall(
-                    f"SELECT session_id,parent_session_id,depth,session_kind,descriptor_json,lifecycle "
+                    f"SELECT session_id,parent_session_id,depth,session_kind,descriptor_json,result_route_json,lifecycle "
                     f"FROM {port.s} WHERE session_id IN ({ph}) AND tenant_id=? AND principal_id=? "
                     "ORDER BY CASE WHEN lifecycle='open' THEN 0 ELSE 1 END, depth ASC, session_id ASC",
                     (*chunk, tenant_id, principal_id),
                 )
             else:
                 chunk_rows = await tx.fetchall(
-                    f"SELECT session_id,parent_session_id,depth,session_kind,descriptor_json,lifecycle "
+                    f"SELECT session_id,parent_session_id,depth,session_kind,descriptor_json,result_route_json,lifecycle "
                     f"FROM {port.s} WHERE parent_session_id IN ({ph}) AND tenant_id=? AND principal_id=? "
                     "ORDER BY CASE WHEN lifecycle='open' THEN 0 ELSE 1 END, depth ASC, session_id ASC",
                     (*chunk, tenant_id, principal_id),
@@ -1766,7 +1800,11 @@ async def _scan_subtree_tx(
                 all_sids.add(sid)
             # Always continue penetrating non-open intermediates so surviving independent L3+ are reached.
             next_frontier.append(sid)
-            if row["lifecycle"] == "open" and row["session_kind"] == "agent":
+            eligible = (
+                (row["lifecycle"] == "open" and row["session_kind"] == "agent")
+                or (include_closed_revivable and _is_closed_revivable_agent(row))
+            )
+            if eligible:
                 try:
                     cfg = json.loads(row["descriptor_json"]).get("config") or {}
                 except Exception:
@@ -1958,6 +1996,7 @@ async def subscribe_subtree(
         all_active_caller_sub_ids: set[str] = set()
         try:
             async with port.db.transaction() as tx:
+                any_future_on = any(r.include_future for r in records)
                 if is_all:
                     direct_rows = await tx.fetchall(
                         f"SELECT session_id FROM {port.s} "
@@ -1971,6 +2010,7 @@ async def subscribe_subtree(
                         tenant_id=actor.tenant_id,
                         principal_id=actor.principal_id,
                         include_roots_in_all=True,
+                        include_closed_revivable=any_future_on,
                     )
                 else:
                     assert target_ref is not None
@@ -1980,9 +2020,9 @@ async def subscribe_subtree(
                         tenant_id=actor.tenant_id,
                         principal_id=actor.principal_id,
                         include_roots_in_all=True,
+                        include_closed_revivable=any_future_on,
                     )
 
-                any_future_on = any(r.include_future for r in records)
                 write_caller_seed = is_all and any_future_on
 
                 # Decide which open nodes to lock (Design 217: depth DESC, session_id ASC; target after descendants; caller last).
@@ -2109,7 +2149,14 @@ async def subscribe_subtree(
 
                 for exp_d, sid, _ in lock_plan:
                     locked = locked_rows.get(sid)
-                    if locked is None or locked["lifecycle"] != "open" or locked["session_kind"] != "agent":
+                    is_closed_rev = (
+                        locked is not None
+                        and sid != caller_sid
+                        and (target_ref is None or sid != target_ref.session_id)
+                        and any_future_on
+                        and _is_closed_revivable_agent(locked)
+                    )
+                    if locked is None or (locked["lifecycle"] != "open" and not is_closed_rev) or locked["session_kind"] != "agent":
                         continue
                     raw_desc = json.loads(locked["descriptor_json"])
                     cfg = dict(raw_desc.get("config") or {})
@@ -2120,6 +2167,11 @@ async def subscribe_subtree(
                         if not write_caller_seed:
                             continue
                         applicable = [r for r in records if r.include_future]
+                    elif is_closed_rev:
+                        applicable = [
+                            r for r in records
+                            if r.include_future and (r.max_depth is None or exp_d <= r.max_depth)
+                        ]
                     else:
                         s_def, s_aliases, s_name = _node_cfg_identity(cfg)
                         applicable = []
@@ -2150,6 +2202,7 @@ async def subscribe_subtree(
                         rules: Sequence[EventSubscriptionRecord],
                         *,
                         _eff_now: int = eff_now,
+                        _silent_cap: bool = is_closed_rev,
                     ) -> tuple[RuntimeDescriptor, list[EventSubscriptionRecord]]:
                         dcfg = dict(desc_obj.get("config") or {})
                         cur_list = list(parse_persisted_subscriptions(dcfg.get("event_subscriptions")))
@@ -2164,7 +2217,10 @@ async def subscribe_subtree(
                                 continue
                             nmap[(r.subscriber_session_id, r.sub_id)] = r
                         final_list = list(nmap.values())
-                        _check_subscription_quotas(final_list)
+                        if _silent_cap:
+                            final_list = _enforce_subscription_quotas_silently(final_list)
+                        else:
+                            _check_subscription_quotas(final_list)
                         dcfg["event_subscriptions"] = [r.to_dict() for r in final_list]
                         return RuntimeDescriptor(**{**desc_obj, "config": dcfg}), final_list
 
@@ -2172,18 +2228,19 @@ async def subscribe_subtree(
                     new_json = canonical(new_desc)
                     new_hash = sha256_canonical(new_desc)
                     raw_next = locked["next_descriptor_json"]
+                    lc_guard = "closed" if is_closed_rev else "open"
                     if raw_next:
                         staged_desc, _ = _apply(json.loads(raw_next), applicable)
                         await tx.execute(
                             f"UPDATE {port.s} SET descriptor_json=?,descriptor_hash=?,"
                             f"next_descriptor_json=?,next_descriptor_hash=?,updated_at={now_sql} "
-                            "WHERE session_id=? AND lifecycle='open'",
+                            f"WHERE session_id=? AND lifecycle='{lc_guard}'",
                             (new_json, new_hash, canonical(staged_desc), sha256_canonical(staged_desc), sid),
                         )
                     else:
                         await tx.execute(
                             f"UPDATE {port.s} SET descriptor_json=?,descriptor_hash=?,updated_at={now_sql} "
-                            "WHERE session_id=? AND lifecycle='open'",
+                            f"WHERE session_id=? AND lifecycle='{lc_guard}'",
                             (new_json, new_hash, sid),
                         )
                     updated_sessions_count += 1
@@ -2335,6 +2392,7 @@ async def unsubscribe_subtree(
                         tenant_id=actor.tenant_id,
                         principal_id=actor.principal_id,
                         include_roots_in_all=True,
+                        include_closed_revivable=True,
                     )
                 else:
                     assert target_ref is not None
@@ -2344,6 +2402,7 @@ async def unsubscribe_subtree(
                         tenant_id=actor.tenant_id,
                         principal_id=actor.principal_id,
                         include_roots_in_all=True,
+                        include_closed_revivable=True,
                     )
 
                 all_descendant_sids = set(scan.all_descendant_sids)
@@ -2428,7 +2487,12 @@ async def unsubscribe_subtree(
 
                 for sid in prune_sids:
                     locked = locked_rows.get(sid)
-                    if locked is None or locked["lifecycle"] != "open" or locked["session_kind"] != "agent":
+                    is_closed_rev = (
+                        locked is not None
+                        and sid != caller_sid
+                        and _is_closed_revivable_agent(locked)
+                    )
+                    if locked is None or (locked["lifecycle"] != "open" and not is_closed_rev) or locked["session_kind"] != "agent":
                         continue
                     raw_desc = json.loads(locked["descriptor_json"])
                     cfg = dict(raw_desc.get("config") or {})
@@ -2495,17 +2559,18 @@ async def unsubscribe_subtree(
                     if cur_changed or next_changed:
                         cur_json = canonical(new_desc) if new_desc is not None else locked["descriptor_json"]
                         cur_hash = sha256_canonical(new_desc) if new_desc is not None else locked["descriptor_hash"]
+                        lc_guard = "closed" if is_closed_rev else "open"
                         if next_changed:
                             await tx.execute(
                                 f"UPDATE {port.s} SET descriptor_json=?,descriptor_hash=?,"
                                 f"next_descriptor_json=?,next_descriptor_hash=?,updated_at={now_sql} "
-                                "WHERE session_id=? AND lifecycle='open'",
+                                f"WHERE session_id=? AND lifecycle='{lc_guard}'",
                                 (cur_json, cur_hash, staged_json, staged_hash, sid),
                             )
                         else:
                             await tx.execute(
                                 f"UPDATE {port.s} SET descriptor_json=?,descriptor_hash=?,updated_at={now_sql} "
-                                "WHERE session_id=? AND lifecycle='open'",
+                                f"WHERE session_id=? AND lifecycle='{lc_guard}'",
                                 (cur_json, cur_hash, sid),
                             )
                         updated_sessions_count += 1

@@ -43,10 +43,10 @@ _VALID_STATE_FILTERS = frozenset({"all", "active", "running", "waiting", "failed
 _VALID_STATUS_INCLUDES = frozenset({"todo", "notes", "messages", "subtasks", "timers", "artifacts"})
 _VALID_MESSAGE_ROLES = frozenset({"user", "assistant", "tool", "system"})
 _ACTIVE_PHASE_STATES = frozenset({
-    "running", "queued", "waiting_children", "waiting_reply", "waiting_timer", "waiting_continuation",
+    "running", "queued", "waiting_children", "waiting_timer", "waiting_continuation",
 })
 _WAITING_PHASE_STATES = frozenset({
-    "waiting_children", "waiting_reply", "waiting_timer", "waiting_continuation",
+    "waiting_children", "waiting_timer", "waiting_continuation",
 })
 _FAILED_PHASE_STATES = frozenset({"failed", "cancelled", "interrupted"})
 
@@ -433,7 +433,6 @@ def _derive_phase_state(
     active_timer_count: int,
     route: Mapping[str, Any],
     send_index: int,
-    has_absorbed_reply: bool,
     latest_terminal_status: str | None,
     cancel_reason: str | None,
 ) -> str:
@@ -448,8 +447,6 @@ def _derive_phase_state(
     if awaiting_continuation:
         if active_child_count > 0:
             return "waiting_children"
-        if route.get("awaiting_reply_send_index") == send_index and not has_absorbed_reply:
-            return "waiting_reply"
         if active_timer_count > 0:
             return "waiting_timer"
         return "waiting_continuation"
@@ -934,7 +931,7 @@ async def list_children(
     closed_clause = "" if include_closed else "AND s.lifecycle<>'closed' "
     rows = await port.db.fetchall(
         "SELECT s.session_id,s.lifecycle,s.execution_state,s.send_index,s.descriptor_json,"
-        "s.cancel_reason,s.created_at,s.updated_at,s.wake_pending_count,"
+        "s.result_route_json,s.cancel_reason,s.created_at,s.updated_at,s.wake_pending_count,"
         "EXISTS("
         f"  SELECT 1 FROM {port.q} q "
         "  WHERE q.session_id=s.session_id "
@@ -972,6 +969,16 @@ async def list_children(
         }
         if child_spec.get("auto_close") is True:
             item_dict["auto_close"] = True
+        raw_route = row.get("result_route_json")
+        if raw_route:
+            try:
+                parsed_route = json.loads(raw_route)
+                if isinstance(parsed_route, dict):
+                    rq = parsed_route.get("rewake_quota")
+                    if isinstance(rq, int) and not isinstance(rq, bool) and rq > 0:
+                        item_dict["rewake_remaining"] = rq
+            except Exception:
+                pass
         from .event_subscriptions import summarize_active_subscriptions
 
         active_subs = summarize_active_subscriptions(cfg.get("event_subscriptions"))
@@ -1027,14 +1034,13 @@ async def _batch_load_node_signals(
     dict[str, int],
     dict[str, int],
     dict[str, str],
-    dict[str, int],
 ]:
     """Batch-load waiting_continuation, latest send terminal status, todo_brief + raw todo,
     timer counts (total & blocking non-after_delivery), last_action, and max user seq in <=4 indexed queries.
     """
     all_sids = list(rows_by_sid.keys())
     if not all_sids:
-        return set(), {}, {}, {}, {}, {}, {}, {}
+        return set(), {}, {}, {}, {}, {}, {}
 
     ph_all = ",".join("?" for _ in all_sids)
 
@@ -1139,24 +1145,6 @@ async def _batch_load_node_signals(
             if bg_act:
                 last_action_by_sid[sid] = bg_act
 
-    # Query 4b: absorbed user reply check (only for waiting nodes stamped with awaiting_reply_send_index)
-    reply_check_sids = [
-        sid for sid in waiting_sids
-        if routes_by_sid.get(sid, {}).get("awaiting_reply_send_index") == int(rows_by_sid[sid]["send_index"])
-    ]
-    max_user_seq_by_sid: dict[str, int] = {}
-    if reply_check_sids:
-        ph_rc = ",".join("?" for _ in reply_check_sids)
-        rc_rows = await port.db.fetchall(
-            f"SELECT session_id, MAX(seq) AS max_user_seq FROM {loop.store.t.messages} "
-            f"WHERE session_id IN ({ph_rc}) AND state='active' AND role='user' "
-            "GROUP BY session_id",
-            tuple(reply_check_sids),
-        )
-        for rr in rc_rows:
-            if rr["max_user_seq"] is not None:
-                max_user_seq_by_sid[str(rr["session_id"])] = int(rr["max_user_seq"])
-
     return (
         waiting_sids,
         latest_term_by_sid,
@@ -1165,7 +1153,6 @@ async def _batch_load_node_signals(
         timer_counts,
         blocking_timer_counts,
         last_action_by_sid,
-        max_user_seq_by_sid,
     )
 
 
@@ -1286,7 +1273,6 @@ async def child_tree(
         timer_counts,
         blocking_timer_counts,
         last_action_by_sid,
-        max_user_seq_by_sid,
     ) = await _batch_load_node_signals(
         loop, port, sig_rows, cfgs_by_sid, routes_by_sid, kinds_by_sid,
     )
@@ -1309,8 +1295,6 @@ async def child_tree(
         active_kid_cnt = max(loaded_active, unloaded_active_children.get(sid, 0))
         active_children_by_sid[sid] = active_kid_cnt
         route = routes_by_sid[sid]
-        after_seq = int(route.get("awaiting_reply_after_seq") or 0)
-        has_absorbed = max_user_seq_by_sid.get(sid, 0) > after_seq
         phase_by_sid[sid] = _derive_phase_state(
             lifecycle=str(row["lifecycle"]),
             execution_state=str(row["execution_state"]),
@@ -1320,7 +1304,6 @@ async def child_tree(
             active_timer_count=blocking_timer_counts.get(sid, 0),
             route=route,
             send_index=int(row["send_index"]),
-            has_absorbed_reply=has_absorbed,
             latest_terminal_status=latest_term_by_sid.get(sid),
             cancel_reason=row["cancel_reason"],
         )
@@ -1382,6 +1365,9 @@ async def child_tree(
             _cs: Mapping[str, Any] = raw_cs if isinstance(raw_cs, Mapping) else {}
             if _cs.get("auto_close") is True:
                 node["auto_close"] = True
+            _nrq = routes_by_sid[sid].get("rewake_quota")
+            if isinstance(_nrq, int) and not isinstance(_nrq, bool) and _nrq > 0:
+                node["rewake_remaining"] = _nrq
             from .event_subscriptions import summarize_active_subscriptions
 
             node_subs = summarize_active_subscriptions(cfg.get("event_subscriptions"))
@@ -1603,7 +1589,6 @@ async def child_status(
         timer_counts,
         blocking_timer_counts,
         last_action_by_sid,
-        max_user_seq_by_sid,
     ) = await _batch_load_node_signals(
         loop, port, rows_by_sid, cfgs_by_sid, routes_by_sid, kinds_by_sid,
     )
@@ -1619,7 +1604,6 @@ async def child_status(
         srsid = str(sr["session_id"])
         skind, sname, sdef, _snote, _sdepth = _node_metadata(str(sr["session_kind"]), cfgs_by_sid[srsid])
         sroute = routes_by_sid[srsid]
-        s_after = int(sroute.get("awaiting_reply_after_seq") or 0)
         s_phase = _derive_phase_state(
             lifecycle=str(sr["lifecycle"]),
             execution_state=str(sr["execution_state"]),
@@ -1629,7 +1613,6 @@ async def child_status(
             active_timer_count=blocking_timer_counts.get(srsid, 0),
             route=sroute,
             send_index=int(sr["send_index"]),
-            has_absorbed_reply=(max_user_seq_by_sid.get(srsid, 0) > s_after),
             latest_terminal_status=latest_term_by_sid.get(srsid),
             cancel_reason=sr["cancel_reason"],
         )
@@ -1691,7 +1674,6 @@ async def child_status(
                     "after_delivery": bool(getattr(t, "after_delivery", False)),
                 })
 
-    t_after = int(route.get("awaiting_reply_after_seq") or 0)
     phase_state = _derive_phase_state(
         lifecycle=str(row["lifecycle"]),
         execution_state=str(row["execution_state"]),
@@ -1701,7 +1683,6 @@ async def child_status(
         active_timer_count=blocking_timers,
         route=route,
         send_index=send_index,
-        has_absorbed_reply=(max_user_seq_by_sid.get(target.session_id, 0) > t_after),
         latest_terminal_status=latest_term_by_sid.get(target.session_id),
         cancel_reason=row["cancel_reason"],
     )
@@ -1772,6 +1753,9 @@ async def child_status(
         _tcs = cfg.get("child_spec") if isinstance(cfg.get("child_spec"), Mapping) else {}
         if _tcs.get("auto_close") is True:
             out["auto_close"] = True
+        _trq = route.get("rewake_quota")
+        if isinstance(_trq, int) and not isinstance(_trq, bool) and _trq > 0:
+            out["rewake_remaining"] = _trq
         from .event_subscriptions import summarize_active_subscriptions
 
         active_subs = summarize_active_subscriptions(cfg.get("event_subscriptions"))

@@ -249,7 +249,6 @@ class _SessionExecution:
         # The ordinary LLM boundary extends this same run-local list. None means
         # claim/factory or a non-LLM path has not established that consumption fact.
         self.consumed: list[InputRef] | None = None
-        self.max_absorbed_follow_up_seq: int = 0
         self.wake_pending = False
         self.urgent_event = asyncio.Event()
         self.cancel_hint = False
@@ -2322,7 +2321,6 @@ class RuntimeWorker:
                         rounds=getattr(result, "rounds", None),
                         projection=getattr(result, "pending_projection", None) if status == "completed" else None,
                         turn_passed=bool(getattr(result, "passed", False)),
-                        max_absorbed_follow_up_seq=ctx.max_absorbed_follow_up_seq,
                         _on_committed=_mark_finalized,
                     )
                 finally:
@@ -2341,6 +2339,7 @@ class RuntimeWorker:
                             subtree="all",
                             close_descendants=True,
                             reason="auto_close",
+                            preserve_target_rewake_quota=True,
                         )
                     except Exception:
                         log.warning(
@@ -2626,8 +2625,6 @@ class RuntimeWorker:
             holding = self.runtime.store._reads_for(target.session_id)
             if holding is not None and holding.wake_inbox_seq is not None:
                 last_wake_seq[0] = holding.wake_inbox_seq
-            if seq is not None and int(seq) > ctx.max_absorbed_follow_up_seq:
-                ctx.max_absorbed_follow_up_seq = int(seq)
             consumed.extend(refs)
             from .follow_up import render_batch_content
             return [{

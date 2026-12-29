@@ -187,9 +187,8 @@ async def test_m2_cross_node_l0_l1_l2_ask_agent_escalation_and_reply(registry_st
                     return LLMResponse(
                         raw_text="",
                         tool_calls=[_tc("l1-esc-l0", "message_agent", {
-                            "target": "parent",
+                            "target_session_id": "parent",
                             "kind": "question",
-                            "continuation_mode": "waiting_after_pass_turn",
                             "message": "WHICH_DB_FOR_L2: L2 asks PG vs SQLite",
                             "options": ["PG", "SQLite"],
                             "note": "上报 L0 拍板",
@@ -222,9 +221,8 @@ async def test_m2_cross_node_l0_l1_l2_ask_agent_escalation_and_reply(registry_st
                     return LLMResponse(
                         raw_text="",
                         tool_calls=[_tc("l2-ask", "message_agent", {
-                            "target": "parent",
+                            "target_session_id": "parent",
                             "kind": "question",
-                            "continuation_mode": "waiting_after_pass_turn",
                             "message": "WHICH_DB_FOR_L2",
                             "options": ["PG", "SQLite"],
                             "note": "向 L1 确认数据库",
@@ -361,9 +359,8 @@ async def test_m2_ask_agent_fast_parent_reply_in_same_send_no_deadlock(registry_
                 return LLMResponse(
                     raw_text="",
                     tool_calls=[_tc("c-ask", "message_agent", {
-                        "target": "parent",
+                        "target_session_id": "parent",
                         "kind": "question",
-                        "continuation_mode": "waiting_after_pass_turn",
                         "message": "NEED_FAST_ANSWER",
                     })],
                 )
@@ -458,10 +455,8 @@ async def test_m2_ask_agent_continuing_mode_and_parent_wake_hook(registry_store)
                 return LLMResponse(
                     raw_text="",
                     tool_calls=[_tc("hu", "message_agent", {
-                        "target": "parent",
+                        "target_session_id": "parent",
                         "kind": "heads_up",
-                        "continuation_mode": "continuing",
-                        "default_if_continuing": "keep shipping",
                         "message": "HEADS_UP_CONTINUING",
                     })],
                 )
@@ -504,7 +499,6 @@ async def test_m2_ask_agent_continuing_mode_and_parent_wake_hook(registry_store)
         assert child_row is not None
         assert len(hook_calls) == 1
         assert hook_calls[0].parent_target.session_id == "hook-l0"
-        assert hook_calls[0].continuation_mode == "continuing"
         assert "HEADS_UP_CONTINUING" in hook_calls[0].envelope_text
         # Child continued and completed immediately (NOT stuck in waiting_continuation)!
         res = await rt.client.wait(
@@ -837,9 +831,8 @@ async def test_m2_gate2_regressions_idempotency_malformed_args_cap_widening_and_
                     return LLMResponse(
                         raw_text="",
                         tool_calls=[_tc("b4-fail-ask", "message_agent", {
-                            "target": "parent",
+                            "target_session_id": "parent",
                             "kind": "question",
-                            "continuation_mode": "waiting_after_pass_turn",
                             "message": "TRIGGER_DELIVERY_FAILURE",
                         })],
                     )

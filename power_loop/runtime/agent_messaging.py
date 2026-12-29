@@ -1,8 +1,14 @@
-"""Symmetric bidirectional cross-agent communication (Design 265 / Design 276: ``message_agent``).
+"""Symmetric bidirectional cross-agent communication (Design 265 / 276 / 291: ``message_agent``).
 
 Provides pluggable topology authorization (default: :class:`AdjacentParentChildPolicy`)
 and an optional host ``parent_wake_hook`` so host applications can preserve main-session
 alert routing (``sub_alert:`` non-fused 3-step wake) without duplicating messaging logic.
+
+Design 291: ``message_agent`` is strictly non-blocking — it never suspends a child loop
+into ``waiting_continuation`` and never withholds ``AGENT_RESULT``. Child -> parent calls
+stamp ``last_outbound_msg_seq`` / ``last_outbound_msg_id`` before delivery (compensated on
+``RuntimeRequestError``), enabling ``final()`` to attach an unclosed-message notice and
+grant ``rewake_quota = 1`` on ``auto_close=True`` sessions.
 """
 from __future__ import annotations
 
@@ -35,9 +41,7 @@ VALID_MESSAGE_KINDS = (
     "reply",
     "instruction",
 )
-VALID_CONTINUATION_MODES = ("waiting_after_pass_turn", "continuing")
 VALID_DELIVERY_MODES = ("follow_up", "steer")
-_BLOCKING_ASK_KINDS = frozenset({"question", "conflict", "missing_context"})
 
 
 @dataclass(frozen=True)
@@ -65,7 +69,6 @@ class MessageParentHookContext:
     call_ref: MessageRef
     tool_call_id: str
     delivery: str  # "follow_up" | "steer"
-    continuation_mode: str
     kind: str
     note: str | None
 
@@ -108,7 +111,7 @@ class AdjacentParentChildPolicy:
 
         clean_target = str(target or "").strip()
         if not clean_target:
-            raise RuntimeRequestError("invalid_options", "target is required")
+            raise RuntimeRequestError("invalid_options", "target_session_id is required")
 
         if clean_target == "parent":
             if caller_parent_sid is None:
@@ -153,12 +156,11 @@ class AdjacentParentChildPolicy:
         ):
             raise RuntimeRequestError(
                 "forbidden",
-                "message_agent target must be 'parent' or a direct agent child session",
+                "message_agent target_session_id must be 'parent' or a direct agent child session",
             )
-        if child_row["lifecycle"] == "suspended":
-            raise RuntimeRequestError("session_suspended", "child session is suspended")
-        if child_row["lifecycle"] != "open":
-            raise RuntimeRequestError("session_closed", "child session is not open")
+        # Design 291: defer closed/suspended checks on parent_to_child to port.accept() so
+        # (1) idempotent retries always hit existing_id before lifecycle errors, and
+        # (2) closed(rewake_quota >= 1) children atomically reopen inside accept().
         return MessageAuthorization(
             direction="parent_to_child",
             target=child_target,
@@ -186,8 +188,6 @@ def format_agent_message_envelope(payload: Mapping[str, Any]) -> str:
     lines.append(f"- kind: {payload['kind']}")
     if payload.get("delivery"):
         lines.append(f"- delivery: {payload['delivery']}")
-    if direction == "child_to_parent":
-        lines.append(f"- continuation_mode: {payload['continuation_mode']}")
     if payload.get("timestamp_utc"):
         lines.append(f"- timestamp_utc: {payload['timestamp_utc']}")
     if payload.get("note"):
@@ -200,12 +200,10 @@ def format_agent_message_envelope(payload: Mapping[str, Any]) -> str:
     if payload.get("options"):
         opts = "\n".join(f"  - {opt}" for opt in payload["options"])
         lines.append(f"- options:\n{opts}")
-    if payload.get("default_if_continuing"):
-        lines.append(f"- default_if_continuing: {payload['default_if_continuing']}")
     if direction == "child_to_parent":
         lines.append(
-            f"- reply_hint: 使用 message_agent(target=\"{payload['from_session_id']}\", "
-            "kind=\"reply\", delivery=\"follow_up\"|\"steer\", message=...) 回复该子 Agent。"
+            f"- reply_hint: 使用 message_agent(target_session_id=\"{payload['from_session_id']}\", "
+            "delivery=\"follow_up\"|\"steer\", message=...) 回复该子 Agent。"
         )
     return "\n".join(lines)
 
@@ -217,25 +215,40 @@ def _caller_name(config: Mapping[str, Any]) -> str | None:
     return str(raw).strip() if isinstance(raw, str) and raw.strip() else None
 
 
+def _resolve_target_arg(target_session_id: Any, target: Any) -> str:
+    clean_primary = target_session_id.strip() if isinstance(target_session_id, str) else ""
+    clean_alias = target.strip() if isinstance(target, str) else ""
+    if target_session_id is not None and not isinstance(target_session_id, str):
+        raise RuntimeRequestError("invalid_options", "target_session_id must be a non-empty string")
+    if target is not None and not isinstance(target, str):
+        raise RuntimeRequestError("invalid_options", "target must be a non-empty string")
+    if clean_primary and clean_alias and clean_primary != clean_alias:
+        raise RuntimeRequestError(
+            "invalid_options",
+            "target_session_id and target cannot specify different values",
+        )
+    resolved = clean_primary or clean_alias
+    if not resolved:
+        raise RuntimeRequestError("invalid_options", "target_session_id must be a non-empty string")
+    return resolved
+
+
 async def send_agent_message(
     loop,
     *,
-    target: str,
-    message: str,
+    target_session_id: str | None = None,
+    target: str | None = None,
+    message: str | None = None,
     delivery: str = "follow_up",
     kind: str | None = None,
-    continuation_mode: str | None = None,
     context: Any = None,
     options: list[str] | None = None,
-    default_if_continuing: str | None = None,
     note: str | None = None,
     policy: AgentMessagePolicy | None = None,
     parent_wake_hook: ParentWakeHook | None = None,
 ) -> dict[str, Any]:
     finite_delegation(loop)
-    if not isinstance(target, str) or not target.strip():
-        raise RuntimeRequestError("invalid_options", "target must be a non-empty string")
-    clean_target = target.strip()
+    clean_target = _resolve_target_arg(target_session_id, target)
     if not isinstance(message, str) or not message.strip():
         raise RuntimeRequestError("invalid_options", "message must be a non-empty string")
     clean_message = message.strip()
@@ -268,28 +281,7 @@ async def send_agent_message(
             raise RuntimeRequestError("invalid_options", "options must be a list of non-empty strings")
         clean_options = [item.strip() for item in options]
 
-    clean_default = (
-        default_if_continuing.strip()
-        if isinstance(default_if_continuing, str) and default_if_continuing.strip()
-        else None
-    )
     clean_note = note.strip() if isinstance(note, str) and note.strip() else None
-
-    explicit_continuation_mode = continuation_mode is not None
-    if continuation_mode is not None:
-        if not isinstance(continuation_mode, str) or not continuation_mode.strip():
-            raise RuntimeRequestError(
-                "invalid_options",
-                f"continuation_mode must be one of {', '.join(VALID_CONTINUATION_MODES)}",
-            )
-        parsed_mode = continuation_mode.strip()
-        if parsed_mode not in VALID_CONTINUATION_MODES:
-            raise RuntimeRequestError(
-                "invalid_options",
-                f"continuation_mode must be one of {', '.join(VALID_CONTINUATION_MODES)}",
-            )
-    else:
-        parsed_mode = None
 
     _, actor = await tool_actor(loop)
     ctx = loop._runtime_worker_context
@@ -314,79 +306,6 @@ async def send_agent_message(
         target=clean_target,
     )
 
-    # Smart default continuation_mode (Design 276 §2.1.2):
-    # - parent_to_child always uses 'continuing'.
-    # - child_to_parent omitting continuation_mode auto-defaults blocking kinds
-    #   (question / conflict / missing_context) without default_if_continuing to
-    #   'waiting_after_pass_turn' so ephemeral auto_close children cannot accidentally
-    #   finish and self-close before getting parent's answer.
-    if auth.direction == "parent_to_child":
-        clean_mode = "continuing"
-    elif parsed_mode is not None:
-        clean_mode = parsed_mode
-    elif eff_kind in _BLOCKING_ASK_KINDS and clean_default is None:
-        clean_mode = "waiting_after_pass_turn"
-    else:
-        clean_mode = "continuing"
-
-    # Child -> Parent blocking ask: stamp awaiting_reply_* BEFORE delivering to parent so even
-    # a 0.1ms fast parent reply cannot race ahead of Condition 4 in _final_tx. Capture previous
-    # marker so explicit undelivered RuntimeRequestError can cleanly compensate without hanging.
-    # Conversely, if caller EXPLICITLY passed continuation_mode="continuing" with kind != "progress",
-    # clear the same-send marker ONLY AFTER delivery succeeds so delivery failure never erases an
-    # earlier blocking question's wait marker (Gate-1 P1-2).
-    stamped_blocking: tuple[int, int, Any, Any] | None = None
-    should_clear_same_send_blocking = bool(
-        auth.direction == "child_to_parent"
-        and explicit_continuation_mode
-        and clean_mode == "continuing"
-        and eff_kind != "progress"
-    )
-    if auth.direction == "child_to_parent" and clean_mode == "waiting_after_pass_turn":
-        cur_si = int(ctx.batch.send_index)
-        cur_after_seq = int(actor.call_ref.seq)
-        async with port.db.transaction() as tx:
-            locked_caller = await port.db.dialect.lock_state(tx, port.s, caller_sid)
-            if (
-                int(locked_caller["owner_epoch"]) != int(ctx.batch.owner_epoch)
-                or locked_caller["execution_state"] != "running"
-            ):
-                from power_loop.contracts.errors import SessionLeaseLost
-                raise SessionLeaseLost(caller_sid)
-            if locked_caller["lifecycle"] != "open":
-                raise RuntimeRequestError("session_closed")
-            prev_route = (
-                json.loads(locked_caller["result_route_json"])
-                if locked_caller["result_route_json"]
-                else {}
-            )
-            prev_si = prev_route.get("awaiting_reply_send_index") if isinstance(prev_route, dict) else None
-            prev_after_seq = prev_route.get("awaiting_reply_after_seq") if isinstance(prev_route, dict) else None
-            await port._mark_session_has_async_waits_tx(
-                tx,
-                locked_caller,
-                awaiting_reply_send_index=cur_si,
-                awaiting_reply_after_seq=cur_after_seq,
-            )
-            stamped_blocking = (cur_si, cur_after_seq, prev_si, prev_after_seq)
-
-    # Parent (depth>=1) -> Child: ensure parent has has_async_waits marked (0 SQL if already tagged!).
-    if (
-        auth.direction == "parent_to_child"
-        and caller_parent_sid is not None
-        and ctx.batch.result_route is not None
-        and not ctx.batch.result_route.get("has_async_waits")
-    ):
-        async with port.db.transaction() as tx:
-            locked_caller = await port.db.dialect.lock_state(tx, port.s, caller_sid)
-            if (
-                int(locked_caller["owner_epoch"]) != int(ctx.batch.owner_epoch)
-                or locked_caller["execution_state"] != "running"
-            ):
-                from power_loop.contracts.errors import SessionLeaseLost
-                raise SessionLeaseLost(caller_sid)
-            await port._mark_session_has_async_waits_tx(tx, locked_caller)
-
     # Deterministic timestamp from the immutable persisted assistant call message (0 extra SQL when cached)
     # so retries across seconds/processes compute the exact same request_hash (no false request_conflict).
     call_created_ms = await loop.store.message_created_at_ms(caller_sid, actor.call_ref.seq)
@@ -404,7 +323,6 @@ async def send_agent_message(
         "to_session_id": auth.target.session_id,
         "kind": eff_kind,
         "delivery": clean_delivery,
-        "continuation_mode": clean_mode,
         "message": clean_message,
     }
     if ts_utc is not None:
@@ -413,8 +331,6 @@ async def send_agent_message(
         payload["context"] = context
     if clean_options:
         payload["options"] = clean_options
-    if clean_default:
-        payload["default_if_continuing"] = clean_default
     if clean_note:
         payload["note"] = clean_note
 
@@ -428,67 +344,66 @@ async def send_agent_message(
     ])[:56]
     priority = "urgent" if clean_delivery == "steer" else "normal"
 
-    async def _compensate_blocking_stamp() -> None:
-        if stamped_blocking is None:
-            return
-        cur_si_c, cur_after_c, prev_si_c, prev_after_c = stamped_blocking
+    # Design 291 Stage A: Child -> Parent stamps last_outbound_msg_seq + last_outbound_msg_id
+    # BEFORE delivery (covering both parent_wake_hook and client.send) to eliminate fast-reply
+    # races, without setting has_async_waits or awaiting_reply_send_index. Compensates on
+    # RuntimeRequestError iff last_outbound_msg_id still matches message_id.
+    stamped_outbound: tuple[str, Any, Any] | None = None
+    if auth.direction == "child_to_parent":
         async with port.db.transaction() as tx:
-            locked_c = await port.db.dialect.lock_state(tx, port.s, caller_sid)
+            locked_caller = await port.db.dialect.lock_state(tx, port.s, caller_sid)
             if (
-                int(locked_c["owner_epoch"]) != int(ctx.batch.owner_epoch)
-                or locked_c["execution_state"] != "running"
-            ):
-                return
-            if not locked_c["result_route_json"]:
-                return
-            r_obj = json.loads(locked_c["result_route_json"])
-            if not isinstance(r_obj, dict):
-                return
-            if (
-                r_obj.get("awaiting_reply_send_index") != cur_si_c
-                or r_obj.get("awaiting_reply_after_seq") != cur_after_c
-            ):
-                return
-            if prev_si_c is None:
-                r_obj.pop("awaiting_reply_send_index", None)
-                r_obj.pop("awaiting_reply_after_seq", None)
-            else:
-                r_obj["awaiting_reply_send_index"] = prev_si_c
-                if prev_after_c is None:
-                    r_obj.pop("awaiting_reply_after_seq", None)
-                else:
-                    r_obj["awaiting_reply_after_seq"] = prev_after_c
-            await tx.execute(
-                f"UPDATE {port.s} SET result_route_json=? WHERE session_id=?",
-                (canonical(r_obj), caller_sid),
-            )
-
-    async def _clear_same_send_blocking_if_needed() -> bool:
-        if not should_clear_same_send_blocking:
-            return False
-        cur_si_cl = int(ctx.batch.send_index)
-        async with port.db.transaction() as tx:
-            locked_c = await port.db.dialect.lock_state(tx, port.s, caller_sid)
-            if (
-                int(locked_c["owner_epoch"]) != int(ctx.batch.owner_epoch)
-                or locked_c["execution_state"] != "running"
+                int(locked_caller["owner_epoch"]) != int(ctx.batch.owner_epoch)
+                or locked_caller["execution_state"] != "running"
             ):
                 from power_loop.contracts.errors import SessionLeaseLost
                 raise SessionLeaseLost(caller_sid)
-            if locked_c["lifecycle"] != "open" or not locked_c["result_route_json"]:
-                return False
+            if locked_caller["lifecycle"] != "open":
+                raise RuntimeRequestError("session_closed")
+            if locked_caller["result_route_json"]:
+                r_obj = json.loads(locked_caller["result_route_json"])
+                if isinstance(r_obj, dict):
+                    prev_seq = r_obj.get("last_outbound_msg_seq")
+                    prev_id = r_obj.get("last_outbound_msg_id")
+                    eff_seq = max(int(actor.call_ref.seq), int(locked_caller["next_seq"]) - 1, 1)
+                    new_seq = max(int(prev_seq) if isinstance(prev_seq, int) else 0, eff_seq)
+                    r_obj["last_outbound_msg_seq"] = new_seq
+                    r_obj["last_outbound_msg_id"] = message_id
+                    await tx.execute(
+                        f"UPDATE {port.s} SET result_route_json=? WHERE session_id=?",
+                        (canonical(r_obj), caller_sid),
+                    )
+                    stamped_outbound = (message_id, prev_seq, prev_id)
+
+    async def _compensate_outbound_stamp() -> None:
+        if stamped_outbound is None:
+            return
+        msg_id_c, prev_seq_c, prev_id_c = stamped_outbound
+        async with port.db.transaction() as tx:
+            locked_c = await port.db.dialect.lock_state(tx, port.s, caller_sid)
+            if (
+                int(locked_c["owner_epoch"]) != int(ctx.batch.owner_epoch)
+                or locked_c["execution_state"] != "running"
+                or not locked_c["result_route_json"]
+            ):
+                return
             r_obj = json.loads(locked_c["result_route_json"])
-            if not isinstance(r_obj, dict) or r_obj.get("awaiting_reply_send_index") != cur_si_cl:
-                return False
-            r_obj.pop("awaiting_reply_send_index", None)
-            r_obj.pop("awaiting_reply_after_seq", None)
+            if not isinstance(r_obj, dict) or r_obj.get("last_outbound_msg_id") != msg_id_c:
+                return
+            if prev_seq_c is None:
+                r_obj.pop("last_outbound_msg_seq", None)
+                r_obj.pop("last_outbound_msg_id", None)
+            else:
+                r_obj["last_outbound_msg_seq"] = prev_seq_c
+                if prev_id_c is None:
+                    r_obj.pop("last_outbound_msg_id", None)
+                else:
+                    r_obj["last_outbound_msg_id"] = prev_id_c
             await tx.execute(
                 f"UPDATE {port.s} SET result_route_json=? WHERE session_id=?",
                 (canonical(r_obj), caller_sid),
             )
-            return True
 
-    cleared_awaiting_reply = False
     if auth.direction == "child_to_parent":
         host_actor = TrustedActor(
             actor.tenant_id,
@@ -516,18 +431,13 @@ async def send_agent_message(
                     call_ref=actor.call_ref,
                     tool_call_id=actor.tool_call_id,
                     delivery=clean_delivery,
-                    continuation_mode=clean_mode,
                     kind=eff_kind,
                     note=clean_note,
                 )
                 hook_out = await parent_wake_hook(hook_ctx)
                 if hook_out is not None:
                     ctx.messaged_targets.add(auth.target.session_id)
-                    cleared_awaiting_reply = await _clear_same_send_blocking_if_needed()
-                    out_dict = dict(hook_out)
-                    if cleared_awaiting_reply and "cleared_awaiting_reply" not in out_dict:
-                        out_dict["cleared_awaiting_reply"] = True
-                    return out_dict
+                    return dict(hook_out)
 
             receipt = await client.send(
                 auth.target,
@@ -540,9 +450,8 @@ async def send_agent_message(
                 reply_route=None,
             )
             ctx.messaged_targets.add(auth.target.session_id)
-            cleared_awaiting_reply = await _clear_same_send_blocking_if_needed()
         except RuntimeRequestError:
-            await _compensate_blocking_stamp()
+            await _compensate_outbound_stamp()
             raise
     else:
         existing_route = (
@@ -570,15 +479,32 @@ async def send_agent_message(
             kind="user",
             reply_route=reply_route,
         )
+        # Parent (depth>=1) -> Child: after delivery succeeds, ensure parent has has_async_waits tagged.
+        if (
+            caller_parent_sid is not None
+            and ctx.batch.result_route is not None
+            and not ctx.batch.result_route.get("has_async_waits")
+        ):
+            async with port.db.transaction() as tx:
+                locked_caller = await port.db.dialect.lock_state(tx, port.s, caller_sid)
+                if (
+                    int(locked_caller["owner_epoch"]) != int(ctx.batch.owner_epoch)
+                    or locked_caller["execution_state"] != "running"
+                ):
+                    from power_loop.contracts.errors import SessionLeaseLost
+                    raise SessionLeaseLost(caller_sid)
+                await port._mark_session_has_async_waits_tx(tx, locked_caller)
 
     out: dict[str, Any] = {
         "status": receipt.state,
+        "state": receipt.state,
         "direction": auth.direction,
         "from_session_id": caller_sid,
         "to_session_id": auth.target.session_id,
+        "target_session_id": auth.target.session_id,
         "kind": eff_kind,
         "delivery": clean_delivery,
-        "continuation_mode": clean_mode,
+        "priority": priority,
         "target": plain(auth.target),
         "input_ref": plain(receipt.input_ref),
         "message_id": receipt.message_id,
@@ -586,10 +512,4 @@ async def send_agent_message(
     }
     if clean_note:
         out["note"] = clean_note
-    if cleared_awaiting_reply:
-        out["cleared_awaiting_reply"] = True
-    if auth.direction == "child_to_parent" and clean_mode == "waiting_after_pass_turn":
-        out["next_step"] = (
-            "Call pass_turn now to yield and wait for your parent's reply without finishing prematurely."
-        )
     return out
