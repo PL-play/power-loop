@@ -1747,27 +1747,27 @@ async def test_wave2_reliability_ttl_reclaim_large_subtree_passive_steer_and_cle
         )
         plain_json = canonical(replace(DESCRIPTOR, config={"agent_depth": 1, "max_agent_depth": 4}))
         plain_hash = sha256_canonical(replace(DESCRIPTOR, config={"agent_depth": 1, "max_agent_depth": 4}))
-        now_iso = "2026-12-29T00:00:00Z"
+        now_ts = 1_700_000_000_000
         async with store._db.transaction() as tx:
             for i in range(300):
                 sid = f"w2-closed-{i:03d}"
                 await tx.execute(
                     f"INSERT INTO {store.t.sessions} (session_id, tenant_id, principal_id, root_session_id, parent_session_id, depth, session_kind, lifecycle, execution_state, cancel_propagation, descriptor_json, descriptor_hash, creation_identity_hash, created_at, updated_at) "
                     "VALUES (?, ?, ?, ?, ?, 1, 'agent', 'closed', 'idle', 'linked', ?, ?, ?, ?, ?)",
-                    (sid, ACTOR.tenant_id, ACTOR.principal_id, big_root.session_id, big_root.session_id, plain_json, plain_hash, "b" * 64, now_iso, now_iso),
+                    (sid, ACTOR.tenant_id, ACTOR.principal_id, big_root.session_id, big_root.session_id, plain_json, plain_hash, "b" * 64, now_ts, now_ts),
                 )
             gc_json = canonical(replace(DESCRIPTOR, config={"agent_depth": 2, "max_agent_depth": 4}))
             gc_hash = sha256_canonical(replace(DESCRIPTOR, config={"agent_depth": 2, "max_agent_depth": 4}))
             await tx.execute(
                 f"INSERT INTO {store.t.sessions} (session_id, tenant_id, principal_id, root_session_id, parent_session_id, depth, session_kind, lifecycle, execution_state, cancel_propagation, descriptor_json, descriptor_hash, creation_identity_hash, created_at, updated_at) "
                 "VALUES ('w2-open-gc299', ?, ?, ?, 'w2-closed-299', 2, 'agent', 'open', 'idle', 'independent', ?, ?, ?, ?, ?)",
-                (ACTOR.tenant_id, ACTOR.principal_id, big_root.session_id, gc_json, gc_hash, "b" * 64, now_iso, now_iso),
+                (ACTOR.tenant_id, ACTOR.principal_id, big_root.session_id, gc_json, gc_hash, "b" * 64, now_ts, now_ts),
             )
             for i in range(3):
                 await tx.execute(
                     f"INSERT INTO {store.t.sessions} (session_id, tenant_id, principal_id, root_session_id, parent_session_id, depth, session_kind, lifecycle, execution_state, cancel_propagation, descriptor_json, descriptor_hash, creation_identity_hash, created_at, updated_at) "
                     "VALUES (?, ?, ?, ?, ?, 1, 'agent', 'open', 'idle', 'linked', ?, ?, ?, ?, ?)",
-                    (f"w2-open-{i}", ACTOR.tenant_id, ACTOR.principal_id, big_root.session_id, big_root.session_id, plain_json, plain_hash, "b" * 64, now_iso, now_iso),
+                    (f"w2-open-{i}", ACTOR.tenant_id, ACTOR.principal_id, big_root.session_id, big_root.session_id, plain_json, plain_hash, "b" * 64, now_ts, now_ts),
                 )
         lp_big, _ = _make_fake_loop(store, inputs, "w2-big-root", replace(DESCRIPTOR, config={"agent_depth": 0}))
         tok_big = _current_session_id.set("w2-big-root")
