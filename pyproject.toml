@@ -78,6 +78,9 @@ dev = [
   "cryptography>=41.0",
 ]
 
+[project.scripts]
+power-loop = "power_loop.cli:main"
+
 [project.urls]
 Homepage = "https://github.com/PL-play/power-loop"
 Repository = "https://github.com/PL-play/power-loop"

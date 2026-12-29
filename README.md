@@ -353,9 +353,26 @@ Full architecture & startup guide: [`docs/architecture.md`](docs/architecture.md
 
 | Repository | Version | Role |
 |---|---|---|
-| **[`PL-play/power-loop`](https://github.com/PL-play/power-loop)** (`power-loop`) | **`v14.14.4`** | Python SDK — Pure stdlib core (Python `>= 3.11`), 100% live same-DB interop with TS |
-| [`PL-play/power-loop-ts`](https://github.com/PL-play/power-loop-ts) (`@power-loop/sdk`) | `v2.0.4` | TypeScript native SDK (Node.js `>= 22`, built-in `node:sqlite`, zero native addons) |
-| [`PL-play/power-loop-spec`](https://github.com/PL-play/power-loop-spec) | `v18.43.0` | Language-neutral Schema 18 + Protocol 43 spec, 3-dialect DDLs, conformance vectors & interop harness |
+| **[`PL-play/power-loop`](https://github.com/PL-play/power-loop)** (`power-loop`) | **`14.17.x`** | Python SDK — Pure stdlib core (Python `>= 3.11`), 100% live same-DB interop with TS |
+| [`PL-play/power-loop-ts`](https://github.com/PL-play/power-loop-ts) (`@power-loop/sdk`) | `2.1.x` | TypeScript native SDK (Node.js `>= 22.13.0`, built-in `node:sqlite`, zero native addons) |
+| [`PL-play/power-loop-spec`](https://github.com/PL-play/power-loop-spec) | `Schema 18 · Protocol 43` | Language-neutral Schema 18 + Protocol 43 spec, 3-dialect DDLs, conformance vectors & interop harness |
+
+---
+
+## Read-Only Store Inspection CLI
+
+Inspect any SQLite, PostgreSQL 16, or MySQL 8.4 `power-loop` store directly from the terminal — opens strictly in `SchemaPolicy.VERIFY` mode and never creates or mutates tables/rows:
+
+```bash
+# Overview: session tree, owner_epoch leases, armed timers, pending inbox
+power-loop inspect ./agent.db
+
+# Single-session detail: active subscriptions, timers, recent messages, usage/fold stats
+power-loop inspect ./agent.db --session sess_abc123 --messages 20
+
+# Machine-readable JSON against PostgreSQL / MySQL (also available via `python -m power_loop`)
+power-loop inspect postgresql://user:pass@127.0.0.1:5432/app --prefix pl_ --json
+```
 
 ---
 

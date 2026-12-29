@@ -338,9 +338,26 @@ report = await probe_capabilities(cfg)  # 探测 image_input、json_schema、too
 
 | 仓库 | 版本 | 角色与定位 |
 |---|---|---|
-| **[`PL-play/power-loop`](https://github.com/PL-play/power-loop)**（`power-loop`） | **`v14.14.4`** | Python SDK —— 纯标准库核心（Python `>= 3.11`），与 TS 100% 同库实时互操作 |
-| [`PL-play/power-loop-ts`](https://github.com/PL-play/power-loop-ts)（`@power-loop/sdk`） | `v2.0.4` | TypeScript 原生 SDK（Node.js `>= 22`，内置 `node:sqlite`，零原生编译） |
-| [`PL-play/power-loop-spec`](https://github.com/PL-play/power-loop-spec) | `v18.43.0` | 语言无关 Schema 18 + Protocol 43 规范、三方言 DDL、一致性向量与黑盒互操作测试框架 |
+| **[`PL-play/power-loop`](https://github.com/PL-play/power-loop)**（`power-loop`） | **`14.17.x`** | Python SDK —— 纯标准库核心（Python `>= 3.11`），与 TS 100% 同库实时互操作 |
+| [`PL-play/power-loop-ts`](https://github.com/PL-play/power-loop-ts)（`@power-loop/sdk`） | `2.1.x` | TypeScript 原生 SDK（Node.js `>= 22.13.0`，内置 `node:sqlite`，零原生编译） |
+| [`PL-play/power-loop-spec`](https://github.com/PL-play/power-loop-spec) | `Schema 18 · Protocol 43` | 语言无关 Schema 18 + Protocol 43 规范、三方言 DDL、一致性向量与黑盒互操作测试框架 |
+
+---
+
+## 轻量只读调试 CLI（`power-loop inspect`）
+
+无需部署后台面板，直接在终端检查任意 SQLite / PostgreSQL 16 / MySQL 8.4 存储的会话树、`owner_epoch` 租约、活跃订阅、定时器与待处理队列（严格以 `SchemaPolicy.VERIFY` 只读打开，绝不建表或改数）：
+
+```bash
+# 总览：会话树、租约剩余/过期状态、已武装定时器与 pending 队列
+power-loop inspect ./agent.db
+
+# 单会话详情：活跃订阅、定时器、最近消息与用量/折叠统计
+power-loop inspect ./agent.db --session sess_abc123 --messages 20
+
+# 输出结构化 JSON 供脚本/管道处理（亦支持 `python -m power_loop inspect`）
+power-loop inspect postgresql://user:pass@127.0.0.1:5432/app --prefix pl_ --json
+```
 
 ---
 
