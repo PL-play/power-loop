@@ -1,0 +1,217 @@
+name: release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  validate-and-build:
+    name: Validate, Test & Build Distributions
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+      is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
+      should_publish: ${{ steps.meta.outputs.should_publish }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+        with:
+          submodules: recursive
+          fetch-depth: 0
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Verify version & tag metadata
+        id: meta
+        shell: python
+        run: |
+          import os
+          import re
+          import sys
+          from pathlib import Path
+
+          init_text = Path("power_loop/__init__.py").read_text(encoding="utf-8")
+          match = re.search(r'^__version__\s*=\s*["\']([^"\']+)["\']', init_text, re.M)
+          if not match:
+              sys.exit("Could not locate __version__ in power_loop/__init__.py")
+          pkg_version = match.group(1)
+
+          ref = os.environ.get("GITHUB_REF", "")
+          if ref.startswith("refs/tags/"):
+              tag = ref.removeprefix("refs/tags/")
+              tag_version = tag.removeprefix("v")
+              if tag_version != pkg_version:
+                  sys.exit(
+                      f"Tag/version mismatch: git tag {tag!r} ({tag_version!r}) "
+                      f"!= power_loop.__version__ ({pkg_version!r})"
+                  )
+              should_publish = "true"
+          else:
+              tag = f"v{pkg_version}"
+              should_publish = "false"
+
+          is_prerelease = (
+              "true" if re.search(r"(a|b|rc|dev|alpha|beta|-)", pkg_version) else "false"
+          )
+
+          out = Path(os.environ["GITHUB_OUTPUT"])
+          with out.open("a", encoding="utf-8") as fh:
+              fh.write(f"version={pkg_version}\n")
+              fh.write(f"tag={tag}\n")
+              fh.write(f"is_prerelease={is_prerelease}\n")
+              fh.write(f"should_publish={should_publish}\n")
+
+          mode = "release" if should_publish == "true" else "dry-run"
+          print(f"mode={mode} version={pkg_version} tag={tag} prerelease={is_prerelease}")
+
+      - name: Install build & test toolchain
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]" build twine
+
+      - name: Lint & Typecheck
+        run: |
+          ruff check .
+          mypy power_loop
+
+      - name: Run offline test suite
+        run: pytest --no-real -m "not bench" -n auto -q
+
+      - name: Build wheel and sdist
+        run: |
+          rm -rf dist
+          python -m build
+          twine check --strict dist/*
+          (cd dist && sha256sum *.whl *.tar.gz > SHA256SUMS.txt)
+          cat dist/SHA256SUMS.txt
+
+      - name: Smoke-test fresh wheel in clean venv (zero extras)
+        run: |
+          python -m venv /tmp/pl-wheel-smoke
+          /tmp/pl-wheel-smoke/bin/pip install --quiet --upgrade pip
+          /tmp/pl-wheel-smoke/bin/pip install --quiet dist/*.whl
+          /tmp/pl-wheel-smoke/bin/power-loop --help >/dev/null
+          /tmp/pl-wheel-smoke/bin/power-loop inspect --help >/dev/null
+          /tmp/pl-wheel-smoke/bin/python - <<'PY'
+          import asyncio
+          import power_loop
+          from power_loop import LLMResponse, StatefulAgentLoop
+
+          class _StubLLM:
+              async def complete(self, request, **kwargs):
+                  return LLMResponse(raw_text="wheel-smoke-ok")
+
+              async def close(self):
+                  pass
+
+          async def main():
+              async with StatefulAgentLoop.open(":memory:", llm=_StubLLM()) as loop:
+                  res = await loop.send("ping")
+                  assert res.final_text == "wheel-smoke-ok", res
+                  assert res.session_id
+
+          asyncio.run(main())
+          print("WHEEL_SMOKE_OK", power_loop.__version__)
+          PY
+
+      - name: Extract release notes from CHANGELOG.md
+        shell: python
+        env:
+          RELEASE_VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          import os
+          import re
+          from pathlib import Path
+
+          ver = os.environ["RELEASE_VERSION"]
+          changelog = Path("CHANGELOG.md").read_text(encoding="utf-8")
+          pattern = re.compile(
+              rf"^## \[{re.escape(ver)}\][^\n]*\n(.*?)(?=^## \[|\Z)",
+              re.M | re.S,
+          )
+          match = pattern.search(changelog)
+          notes = match.group(1).strip() if match else ""
+          Path("dist/release-notes.md").write_text(notes, encoding="utf-8")
+          print(f"Extracted {len(notes)} bytes of release notes for {ver}")
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v6
+        with:
+          name: python-release-dist
+          path: dist/
+          retention-days: 14
+
+  publish-pypi:
+    name: Publish to PyPI (Trusted Publishing)
+    needs: [validate-and-build]
+    if: needs.validate-and-build.outputs.should_publish == 'true'
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/p/power-loop
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - name: Download build artifacts
+        uses: actions/download-artifact@v6
+        with:
+          name: python-release-dist
+          path: dist/
+
+      - name: Keep only wheel & sdist for PyPI upload
+        run: rm -f dist/SHA256SUMS.txt dist/release-notes.md
+
+      - name: Publish to PyPI
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist/
+
+  github-release:
+    name: Create GitHub Release
+    needs: [validate-and-build, publish-pypi]
+    if: needs.validate-and-build.outputs.should_publish == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download build artifacts
+        uses: actions/download-artifact@v6
+        with:
+          name: python-release-dist
+          path: dist/
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.validate-and-build.outputs.tag }}
+          IS_PRERELEASE: ${{ needs.validate-and-build.outputs.is_prerelease }}
+        run: |
+          args=(
+            release create "$TAG"
+            dist/*.whl dist/*.tar.gz dist/SHA256SUMS.txt
+            --title "power-loop $TAG"
+          )
+          if [ "$IS_PRERELEASE" = "true" ]; then
+            args+=(--prerelease)
+          fi
+          if [ -s dist/release-notes.md ]; then
+            args+=(--notes-file dist/release-notes.md)
+          else
+            args+=(--generate-notes)
+          fi
+          gh "${args[@]}"
