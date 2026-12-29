@@ -401,10 +401,17 @@ POWER_LOOP_TEST_MYSQL_DSN="mysql://root:pass@127.0.0.1:33306/power_loop_spec_tes
 pytest --no-real -m "not bench" -n auto -q
 ```
 
-Run an offline example directly:
+Run an offline example or reproducible SQL budget & throughput benchmark directly:
 
 ```bash
+# Single-process durable runtime
 python examples/runtime_single_process.py
+
+# Real OS SIGKILL crash & cross-language owner_epoch takeover demo
+python examples/46_cross_lang_crash_takeover.py
+
+# Reproducible SQL statement budget & durable throughput benchmark (Markdown or --json)
+python -m bench.sql_budget
 ```
 
 ---

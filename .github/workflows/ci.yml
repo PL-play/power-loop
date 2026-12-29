@@ -44,6 +44,11 @@ jobs:
       - name: Pytest (L1 spec conformance + L3 focused subsystem suite)
         run: pytest --no-real -m "not bench" -n auto -q
 
+      - name: Crash Takeover Demo & SQL Budget Benchmark Smoke
+        run: |
+          python examples/46_cross_lang_crash_takeover.py
+          python -m bench.sql_budget --smoke
+
   # H2.5: prove the library imports SDK-free (featherweight positioning). Installs
   # the core only — no [openai]/[anthropic] extras — then imports + runs the
   # lazy-import tests.

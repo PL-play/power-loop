@@ -10,6 +10,7 @@ This project follows Semantic Versioning and implements **Schema 18 + Protocol 4
 - Read-only operational CLI `power-loop inspect` (`python -m power_loop inspect`) for inspecting SQLite / PostgreSQL 16 / MySQL 8.4 session trees, leases, timers, pending inbox items, and per-session details (`--json`, strictly `SchemaPolicy.VERIFY`).
 - Real PostgreSQL 16 & MySQL 8.4 CI job (`db-conformance`) in GitHub Actions.
 - Tag-triggered release workflow (`.github/workflows/release.yml`) with PyPI OIDC Trusted Publishing, clean-venv wheel smoke tests, SHA256 checksums, and automated GitHub Releases (see `RELEASING.md`).
+- Real OS `SIGKILL` cross-language crash takeover demo (`examples/46_cross_lang_crash_takeover.py`) and reproducible SQL budget & durable throughput benchmark (`python -m bench.sql_budget`).
 
 ### Changed
 - Repository hygiene cleanup: consolidated development onto `main`, removed internal design/history notes and personal tool artifacts, renamed internal-numbered examples (`timers_durable.py`, `runtime_single_process.py`, `runtime_shared_workers.py`), and added GitHub issue/PR templates.

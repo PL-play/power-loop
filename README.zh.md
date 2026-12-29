@@ -386,10 +386,17 @@ POWER_LOOP_TEST_MYSQL_DSN="mysql://root:pass@127.0.0.1:33306/power_loop_spec_tes
 pytest --no-real -m "not bench" -n auto -q
 ```
 
-直接运行离线示例：
+直接运行离线示例或可复现的 SQL 预算与吞吐基准测试：
 
 ```bash
+# 单进程持久化运行时示例
 python examples/runtime_single_process.py
+
+# 真实 OS SIGKILL 进程崩溃与跨语言 owner_epoch 接管演示
+python examples/46_cross_lang_crash_takeover.py
+
+# 可复现 SQL 语句预算与持久化吞吐基准（输出 Markdown 表格，支持 --json）
+python -m bench.sql_budget
 ```
 
 ---
