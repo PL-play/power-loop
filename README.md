@@ -359,6 +359,27 @@ Full architecture & startup guide: [`docs/architecture.md`](docs/architecture.md
 
 ---
 
+## Benchmarks & SQL Budget Baseline
+
+Measured locally on 16 vCPU Linux (`SQLite` WAL, Schema 18 / Protocol 43, zero-latency stub LLM) via [`bench/sql_budget.py`](bench/sql_budget.py) and `power-loop-ts` `bench/sql_budget_and_throughput.ts`:
+
+| Metric | Python (`power-loop`) | TypeScript (`@power-loop/sdk`) | Enforced Budget |
+|---|---:|---:|---|
+| Standard send (`accept` + `claim` + `final`) | **8 SQL** / 3 tx | **9 SQL** / 3 tx | `<= 10 SQL, 3 tx, 0 legacy` |
+| Fused send (`accept_and_claim` + `final`) | **6 SQL** / 2 tx | **5 SQL** / 2 tx | `<= 7 SQL, 2 tx, 0 legacy` |
+| Control-plane SQL delta across 3 tool rounds | **`+0`** (4 → 4) | **`+0`** (3 → 3) | Strict **`+0`** per tool round |
+| Sequential durable turns (SQLite WAL, 200 turns) | `72.3 turns/sec` | `365.2 turns/sec` | — |
+| 8-session concurrent fan-out (SQLite WAL, 200 turns) | `118.8 turns/sec` | `781.7 turns/sec` | — |
+
+Reproduce the full table or watch real OS `SIGKILL` cross-language takeover in one command:
+
+```bash
+python -m bench.sql_budget                        # Markdown table (or --json)
+python examples/46_cross_lang_crash_takeover.py   # SIGKILL worker -> owner_epoch takeover + inspect
+```
+
+---
+
 ## Read-Only Store Inspection CLI
 
 Inspect any SQLite, PostgreSQL 16, or MySQL 8.4 `power-loop` store directly from the terminal — opens strictly in `SchemaPolicy.VERIFY` mode and never creates or mutates tables/rows:

@@ -344,6 +344,27 @@ report = await probe_capabilities(cfg)  # 探测 image_input、json_schema、too
 
 ---
 
+## 基准性能与 SQL 预算基线
+
+本机 16 vCPU Linux 实测结果（SQLite WAL，Schema 18 / Protocol 43，零延迟 Stub LLM），均可通过 [`bench/sql_budget.py`](bench/sql_budget.py) 与 `power-loop-ts` `bench/sql_budget_and_throughput.ts` 一键复现：
+
+| 指标 | Python (`power-loop`) | TypeScript (`@power-loop/sdk`) | 强制预算门禁 |
+|---|---:|---:|---|
+| 标准发送（`accept` + `claim` + `final`） | **8 SQL** / 3 tx | **9 SQL** / 3 tx | `<= 10 SQL, 3 tx, 0 legacy` |
+| 融合发送（`accept_and_claim` + `final`） | **6 SQL** / 2 tx | **5 SQL** / 2 tx | `<= 7 SQL, 2 tx, 0 legacy` |
+| 3 轮工具调用控制面 SQL 增量 | **`+0`**（4 → 4） | **`+0`**（3 → 3） | 每工具轮严格 **`+0`** |
+| 单会话顺序持久化吞吐（SQLite WAL，200 轮） | `72.3 turns/sec` | `365.2 turns/sec` | — |
+| 8 会话并发持久化吞吐（SQLite WAL，200 轮） | `118.8 turns/sec` | `781.7 turns/sec` | — |
+
+一条命令复现基准表或演示真实 OS `SIGKILL` 跨语言崩溃接管：
+
+```bash
+python -m bench.sql_budget                        # 输出 Markdown 表格（支持 --json）
+python examples/46_cross_lang_crash_takeover.py   # SIGKILL 强杀 Worker -> owner_epoch 接管 + inspect
+```
+
+---
+
 ## 轻量只读调试 CLI（`power-loop inspect`）
 
 无需部署后台面板，直接在终端检查任意 SQLite / PostgreSQL 16 / MySQL 8.4 存储的会话树、`owner_epoch` 租约、活跃订阅、定时器与待处理队列（严格以 `SchemaPolicy.VERIFY` 只读打开，绝不建表或改数）：
