@@ -1165,6 +1165,7 @@ class StatefulAgentLoop:
                         config=effective_config,
                         hooks=hooks,
                         event_bus=event_bus,
+                        owns_llm=False,
                     )
 
                 factory = RegistryRuntimeFactory()

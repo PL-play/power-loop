@@ -239,8 +239,11 @@ class _Loop:
     strategy: dict[str, Any] = field(default_factory=dict)
 
 
+_MAX_YAML_NODES = 10_000
+
+
 class _StrictLoader(yaml.SafeLoader):
-    """SafeLoader + 重复键报错 + YAML 1.2 布尔。
+    """SafeLoader + 重复键报错 + YAML 1.2 布尔 + 别名膨胀防 DoS。
 
     重复键：YAML 默认静默后者覆盖前者——那是最难查的一类错。
     布尔：YAML 1.1 把 ``on/off/yes/no/y/n`` 都当布尔（著名的「挪威问题」：国家代码 ``NO``
@@ -248,6 +251,37 @@ class _StrictLoader(yaml.SafeLoader):
     ② GHA 反射写出的 ``on: [push]``，键会变成 `True`，报错就成了「顶层不支持 'True'」这种
     看不懂的话。这里收敛到 YAML 1.2：只有 true/false 是布尔，其余是字符串。
     """
+
+    def __init__(self, stream: Any) -> None:
+        super().__init__(stream)
+        self._node_count = 0
+        self._alias_depth = 0
+
+    def compose_node(self, parent: Any, index: Any) -> Any:
+        self._node_count += 1
+        if self._node_count > _MAX_YAML_NODES:
+            raise yaml.composer.ComposerError(
+                None, None, f"YAML 节点数超出上限（>{_MAX_YAML_NODES}）",
+                self.peek_event().start_mark,
+            )
+        if self.check_event(yaml.AliasEvent):
+            raise yaml.composer.ComposerError(
+                None, None, "YAML 别名引用（*alias）已被禁用以防止实体膨胀攻击",
+                self.peek_event().start_mark,
+            )
+        return super().compose_node(parent, index)
+
+    def construct_object(self, node: yaml.Node, deep: bool = False) -> Any:
+        # Guard against exponential alias expansion (Billion Laughs) during construction:
+        # PyYAML caches constructed objects by node id, except when constructing deep copies
+        # or traversing repeated references — cap total recursive visits as well.
+        self._alias_depth += 1
+        if self._alias_depth > _MAX_YAML_NODES * 2:
+            raise yaml.constructor.ConstructorError(
+                None, None, "YAML 展开规模超出安全上限（疑似别名膨胀载荷）",
+                node.start_mark,
+            )
+        return super().construct_object(node, deep=deep)
 
 
 _StrictLoader.yaml_implicit_resolvers = {

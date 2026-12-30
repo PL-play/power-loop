@@ -49,14 +49,14 @@ DEFAULT_DENY_PATTERNS: tuple[DenyPattern, ...] = (
     DenyPattern(
         name="rm_rf_system",
         pattern=(
-            r"\brm\s+"
-            r"(?:(?:-[a-z]+|--[a-z0-9-]+)\s+)*"
-            r"(?:-[a-z]*[rf][a-z]*|--recursive|--force)\s+"
-            r"(?:(?:-[a-z]+|--[a-z0-9-]+|--)\s+)*"
-            r"['\"]?(?:/(?:\*|\s|$|['\"])"
+            r"\brm[ \t]+"
+            r"(?:(?:-[a-z]+|--[a-z0-9-]+)[ \t]+)*"
+            r"(?:-[a-z]*[rf][a-z]*|--(?:recursive|force|no-preserve-root))[ \t]+"
+            r"(?:(?:[^\s;&|()'\"`]+|'[^']*'|\"[^\"]*\")[ \t]+)*"
+            r"['\"]?(?:/+(?:\*|\s|$|['\"])"
             r"|~(?:/|\s|$|['\"])"
             r"|\$home(?:/|\s|$|['\"])|\$\{home\}"
-            r"|/(?:bin|boot|dev|etc|home|lib|lib64|opt|proc|root|run|sbin|srv|sys|usr|var)(?:/|\s|$|['\"]))"
+            r"|/+(?:bin|boot|dev|etc|home|lib|lib64|opt|proc|root|run|sbin|srv|sys|usr|var)(?:/|\s|$|['\"]))"
         ),
         reason="refusing recursive deletion of a root/home/system path",
     ),
@@ -114,16 +114,31 @@ def _compile(pattern: str, flags: int = 0) -> re.Pattern[str]:
     return re.compile(pattern, flags)
 
 
-def _tokenize_for_deny(command: str) -> list[str]:
+def _tokenize_for_deny(command: str, *, preserve_newlines: bool = False) -> list[str]:
     import shlex
 
     def _lex(text: str) -> list[str]:
         try:
-            lexer = shlex.shlex(text, posix=True, punctuation_chars=True)
+            lexer = shlex.shlex(
+                text,
+                posix=True,
+                punctuation_chars=";&|()<>\n" if preserve_newlines else True,
+            )
             lexer.whitespace_split = True
+            if preserve_newlines:
+                lexer.whitespace = " \t\r"
             lexer.commenters = ""
-            return list(lexer)
+            raw = list(lexer)
+            if preserve_newlines:
+                return [";" if "\n" in t and set(t) <= {"\n", ";", "&", "|"} else t for t in raw]
+            return raw
         except ValueError:
+            if preserve_newlines:
+                out: list[str] = []
+                for line in text.splitlines():
+                    out.extend(part for part in re.split(r"([;|&()<>]+|[ \t]+)", line) if part and not part.isspace())
+                    out.append(";")
+                return out
             return [part for part in re.split(r"[\s;|&()<>]+", text) if part]
 
     tokens: list[str] = []
@@ -203,10 +218,14 @@ def dangerous_command_reason(
     # Elide POSIX line continuations so `su\\\ndo` or `rm -r\\\nf /` cannot bypass checks (F-PY-P0-15).
     unwrapped = re.sub(r"\\\r?\n", "", command)
     tokens = _tokenize_for_deny(unwrapped)
-    compact_candidates = [re.sub(r"\s+", " ", unwrapped.strip().lower())]
-    if tokens:
+    # Preserve newline statement boundaries while collapsing horizontal spaces so multi-line
+    # scripts (e.g. `rm -rf ./tmp\ncd /home/user`) never falsely match across lines.
+    normalized_lines = re.sub(r"[ \t]+", " ", unwrapped.replace("\r\n", "\n").replace("\r", "\n").strip().lower())
+    compact_candidates = [normalized_lines]
+    sep_tokens = _tokenize_for_deny(unwrapped, preserve_newlines=True)
+    if sep_tokens:
         # Lexical token stream removes intra-word quotes (`r""m -rf /`, `rm -rf "/"`).
-        dequoted_compact = re.sub(r"\s+", " ", " ".join(tokens).strip().lower())
+        dequoted_compact = re.sub(r"[ \t]+", " ", " ".join(sep_tokens).strip().lower())
         if dequoted_compact != compact_candidates[0]:
             compact_candidates.append(dequoted_compact)
     for dp in r.deny_patterns:

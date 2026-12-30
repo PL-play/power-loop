@@ -728,6 +728,7 @@ async def create(
             )
 
     clean_def = definition.strip() if isinstance(definition, str) and definition.strip() else None
+    resolved_def: Any = None
     resolved_def_aliases: list[str] = []
     if clean_def is not None:
         lookup = resolve_definition_lookup(loop, definition_lookup)
@@ -742,6 +743,7 @@ async def create(
                 max_agent_depth=max_agent_depth,
             ),
         )
+        resolved_def = resolved
         alias_set: set[str] = {clean_def}
         if isinstance(resolved.name, str) and resolved.name.strip():
             alias_set.add(resolved.name.strip())
@@ -779,6 +781,34 @@ async def create(
         agent_depth=child_agent_depth,
         max_agent_depth=max_agent_depth,
     )
+
+    # Enforce parent skills allowlist unless a resolved definition explicitly granted independent skills.
+    raw_parent_skills = parent_cfg.get("skills")
+    if raw_parent_skills is None and isinstance(parent_cfg.get("child_spec"), Mapping):
+        raw_parent_skills = parent_cfg["child_spec"].get("skills")
+    parent_allowed_skills: set[str] | None = (
+        {s.strip() for s in raw_parent_skills if isinstance(s, str) and s.strip()}
+        if isinstance(raw_parent_skills, (list, tuple))
+        else None
+    )
+    skills_independent = bool(
+        resolved_def is not None
+        and getattr(resolved_def, "independent_tools", False)
+        and getattr(resolved_def, "skills", None) is not None
+    )
+    eff_skills: list[str] | None = list(spec.skills) if spec.skills is not None else None
+    if not skills_independent and parent_allowed_skills is not None:
+        if eff_skills is not None:
+            extra_skills = sorted(set(eff_skills) - parent_allowed_skills)
+            if extra_skills:
+                raise RuntimeRequestError(
+                    "forbidden",
+                    f"child skills exceed the current skill grant: {extra_skills}",
+                )
+        else:
+            eff_skills = sorted(parent_allowed_skills)
+    if eff_skills != spec.skills:
+        spec = replace(spec, skills=eff_skills)
     config = _child_config(spec, loop)
     if base_descriptor is not None:
         if getattr(base_descriptor, "kind", None) != "agent":
@@ -819,6 +849,10 @@ async def create(
         "child_spec": child_spec_dict,
         "child_options": plain(options),
     }
+    if eff_skills is not None:
+        child_config["skills"] = eff_skills
+    elif base_descriptor is None:
+        child_config.pop("skills", None)
     if base_descriptor is not None:
         if "max_active_children" not in template_cfg and eff_max_children is not None:
             child_config["max_active_children"] = eff_max_children

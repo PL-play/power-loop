@@ -3601,17 +3601,19 @@ class RuntimeInputStore:
         if not projection.rows:
             return
         from power_loop.runtime.budget import estimate_text_tokens, estimate_tokens
+        from power_loop.runtime.store.store import _dumps, _nul_safe
         from power_loop.runtime.store.types import ProjectMessageRow
         projector = getattr(projection, "projector", None)
         value_groups: list[str] = []
         params: list[Any] = []
         for kind, content, rendered_text in projection.rows:
+            clean_rendered = _nul_safe(rendered_text) if isinstance(rendered_text, str) else rendered_text
             content_json = (
-                content if isinstance(content, str)
-                else json.dumps(content, ensure_ascii=False, separators=(",", ":"))
+                (_nul_safe(content) or "") if isinstance(content, str)
+                else (_dumps(content) or "{}")
             )
-            if rendered_text:
-                tok = estimate_text_tokens(rendered_text)
+            if clean_rendered:
+                tok = estimate_text_tokens(clean_rendered)
             elif projector is not None and hasattr(projector, "render"):
                 parsed_content = content if isinstance(content, dict) else (json.loads(content_json) if content_json else {})
                 temp_row = ProjectMessageRow(
@@ -3619,7 +3621,7 @@ class RuntimeInputStore:
                     send_index=int(send_index),
                     kind=str(kind),
                     content=parsed_content,
-                    rendered_text=rendered_text,
+                    rendered_text=clean_rendered,
                     source_seq_lo=projection.source_seq_lo,
                     source_seq_hi=projection.source_seq_hi,
                     compact_from_send=None,
@@ -3634,7 +3636,7 @@ class RuntimeInputStore:
                 tok = max(1, len(content_json) // 4)
             value_groups.append("(?,?,?,?,?,?,?,NULL,NULL,?,?,?,?)")
             params.extend((
-                sid, int(send_index), str(kind), content_json, rendered_text,
+                sid, int(send_index), str(kind), content_json, clean_rendered,
                 projection.source_seq_lo, projection.source_seq_hi,
                 int(projection.projector_version), int(tok), int(created_at), int(send_index),
             ))
@@ -6691,6 +6693,7 @@ class RuntimeInputStore:
                 )
                 if changed != 1:
                     raise SessionLeaseLost(sid)
+                await self.store.cancel_session_timers_tx(tx, [sid], keep_after_delivery=False)
                 results = tuple(
                     Result(
                         self.record(row).ref, target, terminal, active, None,
@@ -6934,6 +6937,7 @@ class RuntimeInputStore:
     async def _collect_open_descendants_bfs(
         self, tx, *, session_id: str, only_linked: bool = False,
         include_closed_revivable: bool = False,
+        include_independent_drivers: bool = False,
     ) -> list[tuple[str, int, bool]]:
         """Level-by-level BFS over ``idx_sessions_parent`` collecting ALL open/suspended (and
         optionally closed revivable) descendants (traversing through already-closed intermediates)."""
@@ -6946,7 +6950,7 @@ class RuntimeInputStore:
                 break
             ph = ",".join("?" for _ in frontier)
             rows = await tx.fetchall(
-                "SELECT session_id,depth,lifecycle,send_index,ready_item_json,"
+                "SELECT session_id,depth,lifecycle,session_kind,send_index,ready_item_json,"
                 f"cancel_propagation,result_route_json "
                 f"FROM {self.s} WHERE parent_session_id IN ({ph})",
                 tuple(frontier),
@@ -6957,7 +6961,8 @@ class RuntimeInputStore:
                 if cid in visited:
                     continue
                 if only_linked and r["cancel_propagation"] != "linked":
-                    continue
+                    if not (include_independent_drivers and r["session_kind"] == "workflow_driver"):
+                        continue
                 visited.add(cid)
                 next_frontier.append(cid)
                 if r["lifecycle"] in ("open", "suspended") or (
@@ -8199,6 +8204,7 @@ class RuntimeInputStore:
                     "WHERE session_id=? AND status='pending'",
                     (target.session_id,),
                 )
+            await self.store.cancel_session_timers_tx(tx, [target.session_id], keep_after_delivery=False)
 
     # ── Unified Lifecycle & Child Subtree Rebinding (Design 217 §5.1–§5.2) ──
 
@@ -8332,6 +8338,7 @@ class RuntimeInputStore:
                                 session_id=sid,
                                 only_linked=(subtree == "linked"),
                                 include_closed_revivable=True,
+                                include_independent_drivers=preserve_target_rewake_quota,
                             )
                         else:
                             active_desc = await self._collect_active_descendants(
@@ -8360,7 +8367,7 @@ class RuntimeInputStore:
                         lrows = await tx.fetchall(
                             f"SELECT session_id,parent_session_id,root_session_id,depth,"
                             f"lifecycle,session_kind,execution_state,send_index,"
-                            f"ready_item_json,cancel_propagation,result_route_json "
+                            f"wake_pending_count,ready_item_json,cancel_propagation,result_route_json "
                             f"FROM {self.s} WHERE session_id IN ({ph}) "
                             f"ORDER BY session_id ASC{lock_suffix}",
                             tuple(lvl_ids),
@@ -8404,6 +8411,7 @@ class RuntimeInputStore:
                                 session_id=sid,
                                 only_linked=(subtree == "linked"),
                                 include_closed_revivable=True,
+                                include_independent_drivers=preserve_target_rewake_quota,
                             )
                         else:
                             recheck = await self._collect_active_descendants(
@@ -8436,8 +8444,41 @@ class RuntimeInputStore:
                             descendants.extend(desc_by_depth[d_val])
 
                     # Step D (Verified writes): cancel/close ONLY verified locked descendants
+                    closed_descendants: list[str] = []
+                    unclosed_parents: set[str] = set()
                     for d_val in sorted(desc_by_depth, reverse=True):
                         lvl_ids = desc_by_depth[d_val]
+                        if preserve_target_rewake_quota and use_full_bfs:
+                            # Post-final auto_close sweep: NEVER destroy active/queued/waiting/timer-armed
+                            # descendants or any intermediate parent holding an unclosed linked child.
+                            idle_lvl_ids: list[str] = []
+                            for d_sid in lvl_ids:
+                                drow = locked_desc[d_sid]
+                                spared = (
+                                    d_sid in unclosed_parents
+                                    or drow["execution_state"] in ("queued", "running")
+                                    or int(drow.get("wake_pending_count") or 0) > 0
+                                )
+                                if not spared:
+                                    has_wait = await tx.fetchone(
+                                        f"SELECT 1 AS present FROM {self.q} WHERE session_id=? "
+                                        "AND status='waiting_continuation' AND terminal_status IS NULL LIMIT 1",
+                                        (d_sid,),
+                                    )
+                                    if has_wait is not None:
+                                        spared = True
+                                if not spared and await self.store.has_active_timers_tx(tx, d_sid):
+                                    spared = True
+                                if spared:
+                                    p_sid = drow.get("parent_session_id")
+                                    if p_sid:
+                                        unclosed_parents.add(str(p_sid))
+                                    continue
+                                idle_lvl_ids.append(d_sid)
+                            lvl_ids = idle_lvl_ids
+                            if not lvl_ids:
+                                continue
+                        closed_descendants.extend(lvl_ids)
                         ph = ",".join("?" for _ in lvl_ids)
                         if use_full_bfs:
                             if inflight == "abort":
@@ -8530,6 +8571,11 @@ class RuntimeInputStore:
                                 f"updated_at={now_sql} WHERE session_id=?",
                                 (*sl_route_params, sid),
                             )
+
+                    if preserve_target_rewake_quota and use_full_bfs:
+                        closed_desc_set = set(closed_descendants)
+                        descendants = closed_descendants
+                        prestaged_descendants = [s for s in prestaged_descendants if s in closed_desc_set]
 
                     if descendants:
                         ph = ",".join("?" for _ in descendants)
@@ -8668,9 +8714,13 @@ class RuntimeInputStore:
                             )
                             for twr in t_wait_rows:
                                 completed_refs.append(InputRef(target.store_id, sid, twr["item_id"]))
+                        closed_timer_scope = (
+                            set(descendants) if (preserve_target_rewake_quota and use_full_bfs) else None
+                        )
                         agent_timer_sids = [
                             d_sid for d_sid, drow in locked_desc.items()
                             if drow["session_kind"] == "agent"
+                            and (closed_timer_scope is None or d_sid in closed_timer_scope)
                         ]
                         if locked["session_kind"] == "agent":
                             agent_timer_sids.append(sid)
@@ -8971,6 +9021,13 @@ class RuntimeInputStore:
                                 and route_obj["target"].get("session_id") == fp_sid
                             ):
                                 route_obj["target"] = {**route_obj["target"], "session_id": tp_sid}
+                                # Strip stale parent-specific message_agent tracking keys on parent handoff
+                                for stale_key in (
+                                    "last_outbound_msg_seq",
+                                    "last_outbound_msg_id",
+                                    "last_inbound_parent_msg_seq",
+                                ):
+                                    route_obj.pop(stale_key, None)
                                 new_route_json = canonical(route_obj)
                                 child["result_route_json"] = new_route_json
                         child["parent_session_id"] = tp_sid

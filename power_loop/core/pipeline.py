@@ -833,7 +833,11 @@ class AgentPipeline:
                 token = self._tool_tokens.get(work)
                 if token is None:
                     work.cancel()  # Still waiting for a slot.
-                    await asyncio.gather(work, return_exceptions=True)
+                    done_w, _ = await asyncio.wait({work}, timeout=self.config.stop_policy.abort_tool_s)
+                    if work in done_w:
+                        _consume_task_exception(work)
+                    else:
+                        work.add_done_callback(_consume_task_exception)
                     return None
                 token.cancel(stop.reason)
                 return await self._settle_stopped_tool(work, self._interrupt_mode(ctx.tool_name), controlled=stop)
@@ -1906,8 +1910,9 @@ class AgentPipeline:
         rt = reg.get(tool_name) if reg is not None else None
         return bool(rt is not None and async_capable_for(rt.definition, tool_args))
 
-    @staticmethod
-    async def _cancel_pre_tasks(pre: dict[int, tuple[asyncio.Future | None, Any]]) -> None:
+    async def _cancel_pre_tasks(
+        self, pre: dict[int, tuple[asyncio.Future | None, Any]],
+    ) -> None:
         tasks: list[asyncio.Future] = []
         for task, _ in pre.values():
             if task is None:
@@ -1917,7 +1922,12 @@ class AgentPipeline:
             tasks.append(task)
         pre.clear()
         if tasks:
-            await asyncio.gather(*tasks, return_exceptions=True)
+            timeout_s = max(0.05, float(self.config.stop_policy.abort_tool_s))
+            done, pending_t = await asyncio.wait(tasks, timeout=timeout_s)
+            for t in done:
+                _consume_task_exception(t)
+            for t in pending_t:
+                t.add_done_callback(_consume_task_exception)
 
     async def execute_tool(
         self, tool_name: str, tool_args: dict[str, Any], *, count: bool = True,
@@ -2690,6 +2700,19 @@ class AgentPipeline:
             )
             await self.hooks.run_typed_async(HookPoint.ROUND_DECIDE, decide_ctx)
             if decide_ctx.directive == HookDirective.BREAK:
+                await self._resolve_skipped_tool_calls(
+                    tool_calls, reason="hook_break", round_idx=round_idx,
+                )
+                self._emit(
+                    AgentEventType.ROUND_COMPLETED,
+                    RoundCompletedPayload(round_index=round_idx, has_tools=True, used_todo=False),
+                    round_index=round_idx,
+                )
+                await self.hooks.run_typed_async(
+                    HookPoint.ROUND_END,
+                    RoundEndCtx(round_index=round_idx, messages=self.history, has_tools=True, used_todo=False),
+                )
+                await self._emit_sink(self.sink.on_round_ended, round_idx, usage=usage)
                 await self._finalize("hook_break", final_text=assistant_text, rounds=round_idx + 1)
                 return self._make_result("completed", final_text=assistant_text, rounds=round_idx + 1)
             if decide_ctx.directive == HookDirective.SKIP:
@@ -2700,6 +2723,16 @@ class AgentPipeline:
                         {"role": "tool", "tool_call_id": cid, "name": tname, "content": decide_ctx.output},
                         round_index=round_idx,
                     )
+                self._emit(
+                    AgentEventType.ROUND_COMPLETED,
+                    RoundCompletedPayload(round_index=round_idx, has_tools=True, used_todo=False),
+                    round_index=round_idx,
+                )
+                await self.hooks.run_typed_async(
+                    HookPoint.ROUND_END,
+                    RoundEndCtx(round_index=round_idx, messages=self.history, has_tools=True, used_todo=False),
+                )
+                await self._emit_sink(self.sink.on_round_ended, round_idx, usage=usage)
                 continue
 
             if self.tool_registry is None:
@@ -2717,9 +2750,33 @@ class AgentPipeline:
             batch_ctx = ToolsBatchBeforeCtx(
                 round_index=round_idx,
                 messages=self.history,
-                tool_calls=tool_calls,
+                tool_calls=list(tool_calls),
             )
             await self.hooks.run_typed_async(HookPoint.TOOLS_BATCH_BEFORE, batch_ctx)
+            if batch_ctx.directive == HookDirective.BREAK:
+                await self._resolve_skipped_tool_calls(
+                    tool_calls, reason="hook_break", round_idx=round_idx,
+                )
+                self._emit(
+                    AgentEventType.ROUND_COMPLETED,
+                    RoundCompletedPayload(round_index=round_idx, has_tools=True, used_todo=False),
+                    round_index=round_idx,
+                )
+                await self.hooks.run_typed_async(
+                    HookPoint.ROUND_END,
+                    RoundEndCtx(round_index=round_idx, messages=self.history, has_tools=True, used_todo=False),
+                )
+                await self._emit_sink(self.sink.on_round_ended, round_idx, usage=usage)
+                await self._finalize("hook_break", final_text=assistant_text, rounds=round_idx + 1)
+                return self._make_result("completed", final_text=assistant_text, rounds=round_idx + 1)
+            if isinstance(batch_ctx.tool_calls, list):
+                mutated_ids = {str(tc.get("id") or "") for tc in batch_ctx.tool_calls}
+                removed_calls = [tc for tc in tool_calls if str(tc.get("id") or "") not in mutated_ids]
+                if removed_calls:
+                    await self._resolve_skipped_tool_calls(
+                        removed_calls, reason="removed_by_hook", round_idx=round_idx,
+                    )
+                tool_calls = list(batch_ctx.tool_calls)
             skip_batch = batch_ctx.directive == HookDirective.SKIP
 
             # ── Execute tools ──
@@ -3127,9 +3184,10 @@ class AgentPipeline:
             )
             await self._finalize("cancelled", rounds=round_idx)
             return self._make_result("cancelled", final_text=f"[cancelled: {exc.reason}]", rounds=round_idx)
-        except (LLMRetryExhausted, LLMTimeout) as exc:
+        except (LLMRetryExhausted, LLMTimeout, CompactionFailed) as exc:
             reason = (
-                "timeout" if isinstance(exc, LLMTimeout)
+                "compaction_failed" if isinstance(exc, CompactionFailed)
+                else "timeout" if isinstance(exc, LLMTimeout)
                 else "non_retryable" if isinstance(exc, LLMNonRetryable)
                 else "retry_exhausted"
             )

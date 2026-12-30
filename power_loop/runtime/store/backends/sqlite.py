@@ -84,28 +84,64 @@ class _SqliteTransaction:
 
 
 class SqliteDatabase:
-    def __init__(self, conn: sqlite3.Connection, *, path: str) -> None:
+    def __init__(self, conn: sqlite3.Connection, *, path: str, read_only: bool = False) -> None:
         self._conn = conn
         self.path = path
+        self._read_only = read_only
         self.dialect: Dialect = SqliteDialect()
         self._lock = asyncio.Lock()
         self._closed = False
         self._unusable = False
 
     @classmethod
-    def open(cls, path: str = ":memory:") -> SqliteDatabase:
-        if path != ":memory:":
+    def open(cls, path: str | object = ":memory:", *, read_only: bool = False) -> SqliteDatabase:
+        import os
+
+        path_str = os.fspath(path) if isinstance(path, os.PathLike) else str(path)
+        use_uri = False
+        connect_target = path_str
+        if path_str != ":memory:":
             from pathlib import Path
 
-            p = Path(path).expanduser()
-            p.parent.mkdir(parents=True, exist_ok=True)
-            path = str(p)
+            if read_only:
+                use_uri = True
+                if path_str.startswith("file:"):
+                    from urllib.parse import parse_qsl, urlencode
+
+                    base_uri, _, raw_query = path_str.partition("?")
+                    params = parse_qsl(raw_query, keep_blank_values=True)
+                    has_memory_mode = any(k.lower() == "mode" and v.lower() == "memory" for k, v in params)
+                    if not has_memory_mode:
+                        params = [(k, v) for k, v in params if k.lower() != "mode"]
+                        params.append(("mode", "ro"))
+                    connect_target = f"{base_uri}?{urlencode(params)}" if params else base_uri
+                else:
+                    p = Path(path_str).expanduser().resolve()
+                    path_str = str(p)
+                    encoded = path_str.replace("%", "%25").replace("?", "%3F").replace("#", "%23")
+                    connect_target = f"file:{encoded}?mode=ro"
+            else:
+                if path_str.startswith("file:"):
+                    use_uri = True
+                    connect_target = path_str
+                else:
+                    p = Path(path_str).expanduser()
+                    p.parent.mkdir(parents=True, exist_ok=True)
+                    path_str = str(p)
+                    connect_target = path_str
         # isolation_level=None → autocommit; we issue explicit BEGIN/COMMIT/ROLLBACK so
         # the transaction boundary is uniform with the server backends.
-        conn = sqlite3.connect(path, check_same_thread=False, isolation_level=None)
+        conn = sqlite3.connect(
+            connect_target,
+            uri=use_uri,
+            check_same_thread=False,
+            isolation_level=None,
+        )
         try:
             conn.row_factory = sqlite3.Row
-            if path != ":memory:":
+            if read_only:
+                conn.execute("PRAGMA query_only=ON")
+            elif path_str != ":memory:":
                 # auto_vacuum MUST be chosen before the db header is initialized — i.e. before
                 # WAL touches it / before the first table is created — otherwise the PRAGMA is a
                 # silent no-op (mode stays NONE) and incremental_vacuum reclaims nothing. So it
@@ -117,16 +153,16 @@ class SqliteDatabase:
                 conn.execute("PRAGMA synchronous=NORMAL")
             conn.execute("PRAGMA foreign_keys=ON")
             conn.execute("PRAGMA busy_timeout=5000")
-            return cls(conn, path=path)
+            return cls(conn, path=path_str, read_only=read_only)
         except BaseException:
             with suppress(Exception):
                 conn.close()
             raise
 
     @classmethod
-    async def connect(cls, path: str = ":memory:") -> SqliteDatabase:
+    async def connect(cls, path: str = ":memory:", *, read_only: bool = False) -> SqliteDatabase:
         """Async construction; an interrupted open closes its late connection."""
-        task = _worker(cls.open, path)
+        task = _worker(lambda: cls.open(path, read_only=read_only))
         try:
             return await _finish_worker(task)
         except BaseException:
@@ -181,7 +217,7 @@ class SqliteDatabase:
             try:
                 # Include BEGIN in cleanup: its worker can finish acquiring the
                 # write transaction after the awaiting coroutine is cancelled.
-                await self._exec("BEGIN IMMEDIATE")
+                await self._exec("BEGIN" if self._read_only else "BEGIN IMMEDIATE")
                 yield _SqliteTransaction(self)
                 await self._exec("COMMIT")
             except BaseException:

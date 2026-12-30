@@ -163,8 +163,8 @@ All SDKs implement the same language-neutral wire and storage contract (`power-l
 | Component | Package / Repo | Contract Baseline | Runtime |
 |---|---|---|---|
 | **Specification** | [`PL-play/power-loop-spec`](https://github.com/PL-play/power-loop-spec) | Schema 18 · Protocol 43 | Language-neutral DDL + JSON vectors |
-| **Python SDK** | `power-loop` (`14.17.x`) | Schema 18 · Protocol 43 | Python `>= 3.11` (pure stdlib core) |
-| **TypeScript SDK** | `@power-loop/sdk` (`2.1.x`) | Schema 18 · Protocol 43 | Node.js `>= 22.13.0` (`node:sqlite`) |
+| **Python SDK** | `power-loop` (`14.18.x`) | Schema 18 · Protocol 43 | Python `>= 3.11` (pure stdlib core) |
+| **TypeScript SDK** | `@power-loop/sdk` (`2.2.x`) | Schema 18 · Protocol 43 | Node.js `>= 22.13.0` (`node:sqlite`) |
 
 Runnable offline scripts: [`examples/runtime_single_process.py`](examples/runtime_single_process.py) · [`examples/runtime_shared_workers.py`](examples/runtime_shared_workers.py)
 
@@ -353,8 +353,8 @@ Full architecture & startup guide: [`docs/architecture.md`](docs/architecture.md
 
 | Repository | Version | Role |
 |---|---|---|
-| **[`PL-play/power-loop`](https://github.com/PL-play/power-loop)** (`power-loop`) | **`14.17.x`** | Python SDK — Pure stdlib core (Python `>= 3.11`), 100% live same-DB interop with TS |
-| [`PL-play/power-loop-ts`](https://github.com/PL-play/power-loop-ts) (`@power-loop/sdk`) | `2.1.x` | TypeScript native SDK (Node.js `>= 22.13.0`, built-in `node:sqlite`, zero native addons) |
+| **[`PL-play/power-loop`](https://github.com/PL-play/power-loop)** (`power-loop`) | **`14.18.x`** | Python SDK — Pure stdlib core (Python `>= 3.11`), 100% live same-DB interop with TS |
+| [`PL-play/power-loop-ts`](https://github.com/PL-play/power-loop-ts) (`@power-loop/sdk`) | `2.2.x` | TypeScript native SDK (Node.js `>= 22.13.0`, built-in `node:sqlite`, zero native addons) |
 | [`PL-play/power-loop-spec`](https://github.com/PL-play/power-loop-spec) | `Schema 18 · Protocol 43` | Language-neutral Schema 18 + Protocol 43 spec, 3-dialect DDLs, conformance vectors & interop harness |
 
 ---

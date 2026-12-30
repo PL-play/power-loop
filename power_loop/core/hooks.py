@@ -88,19 +88,19 @@ class AgentHooks:
 
     @staticmethod
     def _apply_typed(ctx: BaseHookCtx | HookContext, result: Any) -> None:
-        """Apply handler return value to the context."""
-        if isinstance(result, HookDirective):
+        """Apply handler return value to the context without clobbering a prior non-CONTINUE directive."""
+        if isinstance(result, HookDirective) and result != HookDirective.CONTINUE:
             ctx.directive = result
 
     def run_typed(self, hook_point: HookPoint | str, ctx: BaseHookCtx | HookContext) -> None:
         """Run handlers with a typed context. Handlers mutate *ctx* in place."""
-        for entry in self._handlers.get(str(hook_point), []):
+        for entry in tuple(self._handlers.get(str(hook_point), ())):
             result = entry.handler(ctx)
             self._apply_typed(ctx, result)
 
     async def run_typed_async(self, hook_point: HookPoint | str, ctx: BaseHookCtx | HookContext) -> None:
         """Async version of :meth:`run_typed`."""
-        for entry in self._handlers.get(str(hook_point), []):
+        for entry in tuple(self._handlers.get(str(hook_point), ())):
             result = entry.handler(ctx)
             if hasattr(result, "__await__"):
                 result = await result

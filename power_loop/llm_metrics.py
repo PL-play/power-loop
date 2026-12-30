@@ -150,6 +150,7 @@ class DefaultTokenUsageExtractor:
                 creation_tokens = _token(cache_creation) if cache_creation is not None else 0
                 copied['prompt_tokens'] = input_tokens + read_tokens + creation_tokens
                 copied['prompt_cached_tokens'] = read_tokens if cache_read is not None else None
+                copied['prompt_cache_creation_tokens'] = creation_tokens if cache_creation is not None else None
                 copied['prompt_cache_miss_tokens'] = input_tokens + creation_tokens
                 return _usage(normalize_usage(copied))
             result = _usage(normalize_usage(raw))

@@ -70,7 +70,7 @@ class SkillLoader:
     """
 
     def __init__(self, skills_dir: str | Path | None = None):
-        self.skills_dir: Path = _resolve_skills_dir(skills_dir)
+        self.skills_dir: Path = _resolve_skills_dir(skills_dir).resolve()
         self.skills: dict[str, dict[str, Any]] = {}
         self._load_all()
 
@@ -86,27 +86,45 @@ class SkillLoader:
             return
         for f in sorted(self.skills_dir.glob("*/SKILL.md")):
             name = f.parent.name
+            try:
+                real_f = f.resolve()
+                if not real_f.is_relative_to(self.skills_dir):
+                    logger.warning("skipping symlinked skill escaping skills_dir: %s -> %s", f, real_f)
+                    continue
+            except OSError as exc:
+                logger.warning("skipping unresolvable skill %s: %s", f, exc)
+                continue
             # Read defensively (M-exec-skills-structured-1): a single non-UTF-8 SKILL.md (a binary
             # blob committed by mistake, a Latin-1/UTF-16 file) must not raise out of _load_all and
             # take down EVERY skill. errors="replace" tolerates bad bytes; OSError skips the file.
             try:
-                text = f.read_text(encoding="utf-8", errors="replace")
+                text = real_f.read_text(encoding="utf-8", errors="replace")
             except OSError as exc:
                 logger.warning("skipping unreadable skill %s: %s", f, exc)
                 continue
             meta, body = self._parse_frontmatter(text)
-            self.skills[name] = {"meta": meta, "body": body, "path": str(f.resolve())}
+            self.skills[name] = {"meta": meta, "body": body, "path": str(real_f)}
 
     @staticmethod
     def _parse_frontmatter(text: str) -> tuple[dict[str, Any], str]:
         match = re.match(r"^---\s*\n(.*?)\n---\s*\n(.*)", text, re.DOTALL)
         if not match:
             return {}, text.strip()
+        raw_fm = match.group(1)
         body = match.group(2).strip()
-        if _yaml is None:
+        if _yaml is None or len(raw_fm) > 65536:
             return {}, body
         try:
-            meta = _yaml.safe_load(match.group(1))
+            class _SafeNoAliasLoader(_yaml.SafeLoader):
+                def compose_node(self, parent: Any, index: Any) -> Any:
+                    if self.check_event(_yaml.AliasEvent):
+                        raise _yaml.composer.ComposerError(
+                            None, None, "YAML aliases are not allowed in skill frontmatter",
+                            self.peek_event().start_mark,
+                        )
+                    return super().compose_node(parent, index)
+
+            meta = _yaml.load(raw_fm, Loader=_SafeNoAliasLoader)
             if not isinstance(meta, dict):
                 meta = {}
         except Exception:
@@ -177,7 +195,14 @@ class SkillLoader:
 
     def handle_load_skill(self, name: str) -> str:
         """Handler for the ``load_skill`` tool. Returns the skill's full content."""
-        return self.get_content(name)
+        from power_loop.runtime.runtime_state import get_tool_runtime_context
+        from power_loop.tools.default_tools import _session_allowed_skills
+
+        clean_name = (name or "").strip()
+        allowed_skills = _session_allowed_skills(get_tool_runtime_context())
+        if allowed_skills is not None and clean_name not in allowed_skills:
+            return f"Error: Skill '{clean_name}' is not allowed in this session."
+        return self.get_content(clean_name)
 
 
 # Module-level cache for backward compatibility.

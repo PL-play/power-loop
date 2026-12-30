@@ -68,8 +68,9 @@ _SERVER_PROGS = {"node", "python", "python3", "npm", "npx", "pnpm", "yarn", "bun
 
 _PIPE_TO_SHELL_RE = re.compile(
     r"<\(\s*(?:/\S+/)?(?:curl|wget)\b"
-    r"|(?:^|[\s;&|({!])(?:/\S+/)?(?:sh|bash|zsh|dash|ksh|python\d*(?:\.\d+)?|node|perl|ruby|php)\s+-[a-zA-Z]*c[a-zA-Z]*\s+[\"']?(?:\$\(|`)\s*(?:/\S+/)?(?:curl|wget)\b"
-    r"|(?:^|[\s;&|({!])eval\s+[\"']?(?:\$\(|`)\s*(?:/\S+/)?(?:curl|wget)\b",
+    r"|(?:^|[\s;&|({!])(?:/\S+/)?(?:sh|bash|zsh|dash|ksh|python\d*(?:\.\d+)?|node|perl|ruby|php)[ \t]+-[a-zA-Z]*c[a-zA-Z]*[ \t]+[\"']?(?:\$\(|`)\s*(?:/\S+/)?(?:curl|wget)\b"
+    r"|(?:^|[\s;&|({!])(?:/\S+/)?(?:sh|bash|zsh|dash|ksh|python\d*(?:\.\d+)?|node|perl|ruby|php)(?:[ \t]+[^\s;&|()<>]+)*[ \t]*<<<[ \t]*[\"']?(?:\$\(|`)\s*(?:/\S+/)?(?:curl|wget)\b"
+    r"|(?:^|[\s;&|({!])eval[ \t]+[\"']?(?:\$\(|`)\s*(?:/\S+/)?(?:curl|wget)\b",
     re.I,
 )
 
@@ -511,13 +512,23 @@ def classify_command(command: str, *, _depth: int = 0) -> set[str]:
         elif prog == "npx" or prog == "corepack":
             cats.add("package_install")
         elif prog in _PY_PM:
-            subs = {a for a in args if not a.startswith("-")}
+            subs = {a.lower() for a in args if not a.startswith("-")}
             if subs & _PY_PM_INSTALL or (prog == "uv" and "pip" in subs and "install" in subs):
                 cats.add("package_install")
+            if "download" in subs:
+                cats.add("download")
         elif prog.startswith("python") and "-m" in args:
             m = args.index("-m")
-            if m + 1 < len(args) and args[m + 1] in {"pip", "ensurepip"} and "install" in args:
-                cats.add("package_install")
+            if m + 1 < len(args):
+                mod = args[m + 1].lower()
+                if mod == "ensurepip":
+                    cats.add("package_install")
+                elif mod == "pip":
+                    mod_subs = {a.lower() for a in args[m + 2:] if not a.startswith("-")}
+                    if mod_subs & _PY_PM_INSTALL:
+                        cats.add("package_install")
+                    if "download" in mod_subs:
+                        cats.add("download")
         elif prog in _SYS_PM and sub in _SYS_PM_INSTALL:
             cats.add("package_install")
         elif prog in _LANG_PM and sub in _LANG_PM[prog]:
@@ -534,9 +545,32 @@ def classify_command(command: str, *, _depth: int = 0) -> set[str]:
             ):
                 cats.add("download")
         elif prog == "wget":
-            to_stdout = any(a in {"-O-", "-qO-", "-O", "--output-document=-"} and (a.endswith("-") or
-                            (a == "-O" and "-" in args[args.index(a) + 1:args.index(a) + 2]))
-                            for a in args)
+            # Evaluate the LAST -O / --output-document flag (GNU wget last-option-wins semantics)
+            # so `wget -O - -O evil.sh url` cannot masquerade as stdout-only.
+            last_output: str | None = None
+            ai = 0
+            while ai < len(args):
+                a = args[ai]
+                if a == "--":
+                    break
+                if a in {"-O", "--output-document"}:
+                    last_output = args[ai + 1] if ai + 1 < len(args) else ""
+                    ai += 2
+                    continue
+                if a.startswith("--output-document="):
+                    last_output = a.split("=", 1)[1]
+                elif a.startswith("-O") and len(a) > 2:
+                    last_output = a[2:]
+                elif a.startswith("-") and not a.startswith("--") and "O" in a[1:]:
+                    oidx = a.index("O")
+                    if oidx + 1 < len(a):
+                        last_output = a[oidx + 1:]
+                    else:
+                        last_output = args[ai + 1] if ai + 1 < len(args) else ""
+                        ai += 2
+                        continue
+                ai += 1
+            to_stdout = last_output == "-"
             if not to_stdout or _has_file_output_redirect(typed_seg):
                 cats.add("download")
         elif prog in {"aria2c", "axel"}:

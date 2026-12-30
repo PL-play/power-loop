@@ -120,6 +120,7 @@ class ContextManager:
         input_tokens = 0
         output_tokens = 0
         cache_read = 0
+        cache_creation = 0
         reasoning = 0
         total_tokens = 0
 
@@ -136,6 +137,14 @@ class ContextManager:
                     "prompt_cached_tokens",
                 ],
             )
+            cache_creation = _pick(
+                usage,
+                [
+                    "prompt_cache_creation_tokens",
+                    "cache_creation_input_tokens",
+                    "cache_creation_tokens",
+                ],
+            )
             reasoning = _pick(usage, ["completion_reasoning_tokens", "reasoning_tokens"])
             total_tokens = _pick(usage, ["total_tokens"])
             if total_tokens == 0 and (input_tokens or output_tokens):
@@ -149,19 +158,21 @@ class ContextManager:
             "prompt_tokens": input_tokens,
             "completion_tokens": output_tokens,
             "cache_read_tokens": cache_read,
+            "cache_creation_tokens": cache_creation,
             "reasoning_tokens": reasoning,
             "total_tokens": total_tokens,
             # 与常见 OpenAI usage 字段对齐的别名
             "input": input_tokens,
             "output": output_tokens,
             "cache_read": cache_read,
+            "cache_creation": cache_creation,
             "reasoning": reasoning,
         }
         self.token_usage = usage_out
         totals = self.usage_totals
         totals["calls"] = totals.get("calls", 0) + 1
         for key in ("prompt_tokens", "completion_tokens", "cache_read_tokens",
-                    "reasoning_tokens", "total_tokens"):
+                    "cache_creation_tokens", "reasoning_tokens", "total_tokens"):
             totals[key] = totals.get(key, 0) + usage_out[key]
         return usage_out
 

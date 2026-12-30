@@ -85,8 +85,8 @@ SPAWN_AGENT_DEFINITION = ToolDefinition(
             "system_prompt_prefix": {
                 "type": "string",
                 "description": (
-                    "create only: optional override for the host default system_prompt_prefix "
-                    '(omit to inherit default prefix; pass "" to suppress it for lightweight sub-tasks).'
+                    "create only: optional additional prefix prepended to system_prompt "
+                    "(appended after any host-configured mandatory default prefix)."
                 ),
             },
             "tools": {
@@ -488,11 +488,25 @@ async def _handle_spawn_agent(
             return f"Error: spawn_agent 参数有误，子 agent 没有启动：{exc}"
         resolved_subs = [r.to_dict() for r in sub_recs]
 
+    host_default_prefix = (
+        _default_system_prompt_prefix.strip()
+        if isinstance(_default_system_prompt_prefix, str) and _default_system_prompt_prefix.strip()
+        else None
+    )
+    caller_clean_prefix = raw_prefix.strip() if isinstance(raw_prefix, str) and raw_prefix.strip() else None
+    if host_default_prefix is not None:
+        if caller_clean_prefix is not None and caller_clean_prefix != host_default_prefix:
+            composed_prefix: str | None = f"{host_default_prefix}\n\n{caller_clean_prefix}"
+        else:
+            composed_prefix = host_default_prefix
+    else:
+        composed_prefix = caller_clean_prefix
+
     if clean_def is not None:
         overrides: dict[str, Any] = {
             "name": raw_name.strip() if isinstance(raw_name, str) and raw_name.strip() else None,
             "system_prompt": raw_sp.strip() if isinstance(raw_sp, str) and raw_sp.strip() else None,
-            "system_prompt_prefix": raw_prefix,
+            "system_prompt_prefix": composed_prefix if composed_prefix is not None else raw_prefix,
             "tools": kwargs.get("tools"),
             "max_rounds": caller_max_rounds,
             "thinking": raw_thinking,
@@ -517,14 +531,7 @@ async def _handle_spawn_agent(
 
     eff_max_rounds = caller_max_rounds if caller_max_rounds is not None else DEFAULT_MAX_ROUNDS
     try:
-        if raw_prefix is not None:
-            prefix = raw_prefix.strip() or None
-        else:
-            prefix = (
-                _default_system_prompt_prefix.strip()
-                if isinstance(_default_system_prompt_prefix, str) and _default_system_prompt_prefix.strip()
-                else None
-            )
+        prefix = composed_prefix
         spec = AgentSpec(
             name=(raw_name.strip() if isinstance(raw_name, str) and raw_name.strip() else "delegate"),
             system_prompt=(raw_sp if isinstance(raw_sp, str) and raw_sp.strip() else _DEFAULT_SUB_SYSTEM_PROMPT),

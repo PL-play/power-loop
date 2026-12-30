@@ -2336,7 +2336,7 @@ class RuntimeWorker:
                             "closed",
                             actor=actor,
                             inflight="drain",
-                            subtree="all",
+                            subtree="linked",
                             close_descendants=True,
                             reason="auto_close",
                             preserve_target_rewake_quota=True,
@@ -2897,7 +2897,17 @@ class RuntimeWorker:
                     ctx.shutdown_interrupted = True
             for task in pending:
                 task.cancel("worker shutdown timeout")
-            await asyncio.gather(*pending, return_exceptions=True)
+            if pending:
+                cancel_grace = max(0.5, min(float(timeout_s), 5.0))
+                done_cancelled, still_stuck = await asyncio.wait(pending, timeout=cancel_grace)
+                for t in done_cancelled:
+                    with contextlib.suppress(BaseException):
+                        t.result()
+                if still_stuck:
+                    log.warning(
+                        "shutdown timed out waiting for %d cancelled task(s) that ignored CancelledError",
+                        len(still_stuck),
+                    )
             # Cancel and await periodic renewal AFTER in-flight tasks drain (and BEFORE
             # graceful_release) so active leases stay renewed during graceful shutdown without
             # overlapping batch_renew with graceful_release (PY-P1-16 / Polish #3).

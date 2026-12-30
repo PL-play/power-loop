@@ -31,9 +31,12 @@ class ExecutionEnvironment:
     resource_scope: str = "process"
     # Optional host event bus, resolved by the factory on this worker.
     event_bus: object = None
+    # When False, ``llm`` is shared across turns/sessions (e.g. StatefulAgentLoop.open)
+    # and must not be closed by per-turn ``env.aclose()``.
+    owns_llm: bool = True
 
     async def aclose(self):
-        if self.llm is not None:
+        if self.llm is not None and self.owns_llm:
             await self.llm.close()
         if self.resources is not None:
             await self.resources.aclose()

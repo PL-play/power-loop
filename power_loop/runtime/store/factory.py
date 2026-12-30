@@ -35,10 +35,11 @@ async def open_store(
     max_spawn_depth: int = DEFAULT_MAX_SPAWN_DEPTH,
     table_prefix: str = DEFAULT_TABLE_PREFIX,
     schema: SchemaPolicy | str | None = None,
+    read_only: bool = False,
 ) -> SessionStore:
     """Open an async store for ``dsn`` (scheme → backend), provisioned per ``schema``
     (:class:`SchemaPolicy`, default AUTO_CREATE). Only the current schema is supported."""
-    db = await _make_database(dsn)
+    db = await _make_database(dsn, read_only=read_only)
     try:
         version = await ensure_schema(db, table_prefix, policy=schema)
         store = SessionStore(db, max_spawn_depth=max_spawn_depth, table_prefix=table_prefix)
@@ -83,7 +84,7 @@ def _sqlite_path(dsn: str) -> str:
     return path or ":memory:"
 
 
-async def _make_database(dsn: str) -> Database:
+async def _make_database(dsn: str, *, read_only: bool = False) -> Database:
     scheme, normalized = _split_scheme(dsn)
     if scheme in ("postgresql", "postgres"):
         from power_loop.runtime.store.backends.postgres import PostgresDatabase
@@ -97,11 +98,11 @@ async def _make_database(dsn: str) -> Database:
         # ":memory:", a "sqlite://…" URL, or a bare filesystem path.
         from power_loop.runtime.store.backends.sqlite import SqliteDatabase
 
-        return await SqliteDatabase.connect(_sqlite_path(dsn))
+        return await SqliteDatabase.connect(_sqlite_path(dsn), read_only=read_only)
     # Unknown scheme: do NOT silently fall through to a SQLite file named after the DSN —
-    # that masks a typo/misconfig and writes to the wrong place.
+    # and never echo the raw DSN (which may contain credentials) into the error message.
     raise ValueError(
-        f"unsupported store DSN scheme {scheme!r} in {dsn!r}; expected sqlite:// (or a "
+        f"unsupported store DSN scheme {scheme!r}; expected sqlite:// (or a "
         "bare filesystem path / ':memory:'), postgresql://, or mysql:// — a SQLAlchemy-style "
         "'+driver' suffix (e.g. postgresql+psycopg://) is accepted and ignored."
     )

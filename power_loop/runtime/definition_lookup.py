@@ -142,7 +142,13 @@ def merge_resolved_definition(
         if not isinstance(system_prompt_prefix, str):
             raise RuntimeRequestError("invalid_options", "system_prompt_prefix must be a string")
         override_prefix = system_prompt_prefix.strip() or None
-        prefix: str | None = override_prefix
+        if res_prefix is not None:
+            if override_prefix is not None and override_prefix != res_prefix:
+                prefix: str | None = f"{res_prefix}\n\n{override_prefix}"
+            else:
+                prefix = res_prefix
+        else:
+            prefix = override_prefix
         body = "\n\n".join(part for part in (res_sp, caller_sp) if part)
         if not body and prefix is not None:
             body = prefix
@@ -231,7 +237,7 @@ def merge_resolved_definition(
         system_prompt=body,
         system_prompt_prefix=prefix,
         tools=eff_tools,
-        independent_tools=bool(resolved.independent_tools),
+        independent_tools=bool(resolved.independent_tools and resolved.tools is not None),
         skills=eff_skills,
         max_rounds=eff_max_rounds,
         max_tokens=eff_max_tokens,

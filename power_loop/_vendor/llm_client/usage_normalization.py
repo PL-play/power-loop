@@ -85,6 +85,13 @@ def normalize_usage(usage: Any) -> dict[str, Any]:
     prompt_cached_tokens = _pick_int(raw, ['prompt_cache_hit_tokens', 'cached_tokens', 'cache_hit_tokens', 'prompt_cached_tokens'])
     if prompt_cached_tokens is None:
         prompt_cached_tokens = _pick_int(prompt_details, ['cached_tokens', 'cache_hit_tokens', 'cacheHitTokens'])
+    prompt_cache_creation_tokens = _pick_int(
+        raw, ['prompt_cache_creation_tokens', 'cache_creation_input_tokens', 'cache_creation_tokens']
+    )
+    if prompt_cache_creation_tokens is None:
+        prompt_cache_creation_tokens = _pick_int(
+            prompt_details, ['cache_creation_tokens', 'cache_creation_input_tokens']
+        )
     prompt_cache_miss_tokens = _pick_int(raw, ['prompt_cache_miss_tokens', 'cache_miss_tokens', 'cacheMissTokens'])
     if prompt_cache_miss_tokens is None:
         prompt_cache_miss_tokens = _pick_int(prompt_details, ['cache_miss_tokens', 'cacheMissTokens'])
@@ -135,6 +142,7 @@ def normalize_usage(usage: Any) -> dict[str, Any]:
     raw['total_tokens'] = total
     raw['prompt_audio_tokens'] = prompt_audio_tokens
     raw['prompt_cached_tokens'] = prompt_cached_tokens
+    raw['prompt_cache_creation_tokens'] = prompt_cache_creation_tokens
     raw['prompt_cache_miss_tokens'] = prompt_cache_miss_tokens
     raw['prompt_text_tokens'] = prompt_text_tokens
     raw['prompt_image_tokens'] = prompt_image_tokens

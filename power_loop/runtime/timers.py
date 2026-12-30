@@ -168,6 +168,12 @@ class TimerRunner:
                 self._emit(timer, 'cancelled')
                 return
             desc_cfg = getattr(session.descriptor, 'config', None) or {}
+            if session.lifecycle == 'suspended':
+                # Suspended sessions pause timer delivery; restore armed state instead of killing it.
+                await self.store.transition_timer(timer.session_id, timer.timer_id,
+                    from_status='firing', to_status='armed')
+                self._emit(timer, 'deferred')
+                return
             if (session.session_kind != 'agent' or session.lifecycle != 'open'
                     or 'workflow_node' in desc_cfg):
                 await self.store.transition_timer(timer.session_id, timer.timer_id,

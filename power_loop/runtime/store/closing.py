@@ -1,7 +1,9 @@
 """Session closure and bounded deletion, serialized with admission on sessions."""
 from __future__ import annotations
 
+import json
 import time
+from typing import Any
 
 from power_loop.contracts.errors import SessionBusy
 
@@ -195,22 +197,51 @@ async def lock_sessions(
     )
 
 
+def _strip_rewake_from_route_json(raw_route: Any) -> tuple[str | None, bool]:
+    if not raw_route:
+        return None, False
+    try:
+        obj = json.loads(raw_route) if isinstance(raw_route, str) else dict(raw_route)
+    except Exception:
+        return None, False
+    if not isinstance(obj, dict):
+        return None, False
+    changed = False
+    for key in (
+        "rewake_quota",
+        "last_outbound_msg_seq",
+        "last_outbound_msg_id",
+        "last_inbound_parent_msg_seq",
+    ):
+        if key in obj:
+            obj.pop(key, None)
+            changed = True
+    if not changed:
+        return None, False
+    return json.dumps(obj, ensure_ascii=False, sort_keys=True, separators=(",", ":")), True
+
+
 async def mark_closing(store, tx, row):
     now = time.time_ns() // 1_000_000
+    next_route, route_changed = _strip_rewake_from_route_json(row.get('result_route_json'))
+    route_sql = ",result_route_json=?" if route_changed else ""
+    route_params = (next_route,) if route_changed else ()
     changed = await tx.execute(
         f"UPDATE {store.t.sessions} SET lifecycle='closing',"
-        "pending_count=0,pending_bytes=0,updated_at=? "
+        f"pending_count=0,pending_bytes=0{route_sql},updated_at=? "
         "WHERE session_id=? AND lifecycle IN ('open','suspended')",
-        (now, row['session_id']),
+        (*route_params, now, row['session_id']),
     )
-    if changed and int(row.get('pending_count') or 0) > 0:
-        # Void any residual wake=0 pending notices so retention can purge the closed session.
-        await tx.execute(
-            f"UPDATE {store.t.follow_up_queue} SET status='void',terminal_status='cancelled',"
-            "cancel_by='removed',error_code='session_closed',completed_at=? "
-            "WHERE session_id=? AND status='pending'",
-            (now, row['session_id']),
-        )
+    if changed:
+        if int(row.get('pending_count') or 0) > 0:
+            # Void any residual wake=0 pending notices so retention can purge the closed session.
+            await tx.execute(
+                f"UPDATE {store.t.follow_up_queue} SET status='void',terminal_status='cancelled',"
+                "cancel_by='removed',error_code='session_closed',completed_at=? "
+                "WHERE session_id=? AND status='pending'",
+                (now, row['session_id']),
+            )
+        await store.cancel_session_timers_tx(tx, [row['session_id']], keep_after_delivery=False)
     return changed
 
 
@@ -230,7 +261,17 @@ async def close_if_idle(store, session_ids, *, cascade=True, limit=1000, resourc
                         return 'busy'
                 if resource_guard is not None and not resource_guard([row['session_id'] for row in rows]):
                     return 'busy'
+                now = time.time_ns() // 1_000_000
                 for row in rows:
+                    if row['lifecycle'] == 'closed':
+                        next_route, route_changed = _strip_rewake_from_route_json(row.get('result_route_json'))
+                        if route_changed:
+                            await tx.execute(
+                                f"UPDATE {store.t.sessions} SET result_route_json=?,updated_at=? "
+                                "WHERE session_id=? AND lifecycle='closed'",
+                                (next_route, now, row['session_id']),
+                            )
+                        continue
                     if row['lifecycle'] not in ('open', 'suspended'):
                         continue
                     if not remaining:

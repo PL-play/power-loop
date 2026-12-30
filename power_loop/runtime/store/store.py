@@ -134,10 +134,27 @@ def _nul_safe(v: str | None) -> str | None:
     return v.replace("\x00", "") if isinstance(v, str) and "\x00" in v else v
 
 
+def _strip_nul_obj(obj: Any) -> Any:
+    """Recursively strip NUL (\\x00) characters before JSON serialization so PostgreSQL
+    16 ``::jsonb`` casts never crash with ``22P05`` on escaped ``\\u0000`` sequences."""
+    if isinstance(obj, str):
+        return obj.replace("\x00", "") if "\x00" in obj else obj
+    if isinstance(obj, dict):
+        return {
+            (_strip_nul_obj(k) if isinstance(k, str) else k): _strip_nul_obj(v)
+            for k, v in obj.items()
+        }
+    if isinstance(obj, list):
+        return [_strip_nul_obj(x) for x in obj]
+    if isinstance(obj, tuple):
+        return [_strip_nul_obj(x) for x in obj]
+    return obj
+
+
 def _dumps(obj: Any) -> str | None:
     if obj is None:
         return None
-    return _nul_safe(json.dumps(obj, ensure_ascii=False, separators=(",", ":")))
+    return _nul_safe(json.dumps(_strip_nul_obj(obj), ensure_ascii=False, separators=(",", ":")))
 
 
 def _loads(s: str | None) -> Any:
@@ -2264,11 +2281,13 @@ class SessionStore:
 
     async def due_timers(self, *, now=None, limit=50):
         rows = await self._db.fetchall(
-            f"SELECT value_json FROM {self.t.session_runtime_state} "
-            f"WHERE {self._timer_key_prefix_sql()} "
-            f"AND {self._timer_json_field('status')}='armed' "
-            f"AND {self._timer_json_field('due_at', number=True)}<=? "
-            f"ORDER BY {self._timer_json_field('due_at', number=True)} LIMIT ?",
+            f"SELECT rs.value_json FROM {self.t.session_runtime_state} rs "
+            f"JOIN {self.t.sessions} s ON s.session_id = rs.session_id "
+            f"WHERE s.lifecycle='open' "
+            f"AND {self._timer_key_prefix_sql(alias='rs')} "
+            f"AND {self._timer_json_field('status', alias='rs')}='armed' "
+            f"AND {self._timer_json_field('due_at', number=True, alias='rs')}<=? "
+            f"ORDER BY {self._timer_json_field('due_at', number=True, alias='rs')} LIMIT ?",
             (_now_ms() if now is None else int(now), int(limit)),
         )
         return [self._timer_from_dict(_loads(row['value_json'])) for row in rows]
@@ -2517,23 +2536,28 @@ class SessionStore:
 
     async def list_notes(self, session_id, *, include_expired: bool = False):
         rows = await self._db.fetchall(
-            f"SELECT value_json FROM {self.t.session_runtime_state} "
+            f"SELECT state_key, value_json, updated_at FROM {self.t.session_runtime_state} "
             f"WHERE session_id=? AND state_key LIKE 'note:%' ORDER BY {self._json_field('note_id', number=True)}",
             (session_id,),
         )
-        parsed = [NoteRow(**_loads(row["value_json"])) for row in rows]
+        entries = [(row["state_key"], row["value_json"], row["updated_at"], NoteRow(**_loads(row["value_json"]))) for row in rows]
         if include_expired:
-            return parsed
+            return [note for _, _, _, note in entries]
         now = _now_ms()
         active: list[NoteRow] = []
-        expired_ids: list[int] = []
-        for note in parsed:
+        expired_rows: list[tuple[str, str, int]] = []
+        for skey, raw_val, updated_at, note in entries:
             if note.expires_at is not None and note.expires_at <= now:
-                expired_ids.append(note.note_id)
+                expired_rows.append((str(skey), str(raw_val), int(updated_at)))
             else:
                 active.append(note)
-        for nid in expired_ids:
-            await self.delete_note(session_id, nid)
+        for skey, raw_val, updated_at in expired_rows:
+            # CAS guard: never delete a note that was concurrently renewed/updated after the read
+            await self._db.execute(
+                f"DELETE FROM {self.t.session_runtime_state} "
+                "WHERE session_id=? AND state_key=? AND updated_at=? AND value_json=?",
+                (session_id, skey, updated_at, raw_val),
+            )
         return active
 
     async def count_notes(self, session_id):

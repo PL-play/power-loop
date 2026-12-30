@@ -40,9 +40,18 @@ def _check_local_sqlite_exists(dsn: str) -> None:
         path_str = raw[len("sqlite:///") :]
     elif lower.startswith("sqlite://"):
         path_str = raw[len("sqlite://") :]
-    if path_str.startswith("file:") or path_str == ":memory:":
+    if path_str == ":memory:":
         return
-    path = Path(path_str)
+    if path_str.startswith("file:"):
+        uri_body, _, uri_query = path_str[len("file:") :].partition("?")
+        if uri_body == ":memory:" or "mode=memory" in uri_query.lower():
+            return
+        from urllib.parse import unquote
+
+        path_str = unquote(uri_body)
+        if not path_str:
+            return
+    path = Path(path_str).expanduser()
     if not path.is_file():
         raise FileNotFoundError(f"SQLite database file not found: {path}")
 
@@ -150,14 +159,13 @@ def _extract_session_summary(row: dict[str, Any], *, now_ms: int) -> dict[str, A
         "wake_pending_count": int(row.get("wake_pending_count") or 0),
         "cancel_seq": int(row.get("cancel_seq") or 0),
         "cancel_reason": str(row["cancel_reason"]) if row.get("cancel_reason") is not None else None,
+        "rewake_remaining": rewake_remaining,
         "active_subscriptions": active_subs,
         "active_subscription_count": len(active_subs),
         "fold_stats": fold_stats if isinstance(fold_stats, dict) else None,
         "created_at": int(row.get("created_at") or 0),
         "updated_at": int(row.get("updated_at") or 0),
     }
-    if rewake_remaining is not None:
-        summary["rewake_remaining"] = rewake_remaining
     return summary
 
 
@@ -262,7 +270,7 @@ async def inspect_store_instance(
         recent_messages = [
             {
                 "seq": int(r["seq"]),
-                "send_index": int(r["send_index"]),
+                "send_index": int(r["send_index"]) if r.get("send_index") is not None else None,
                 "role": str(r["role"]),
                 "state": str(r["state"]),
                 "name": str(r["name"]) if r.get("name") is not None else None,
@@ -340,9 +348,11 @@ async def inspect_store_instance(
     )
     sessions = [_extract_session_summary(dict(r), now_ms=now) for r in sess_rows]
 
+    status_expr = store._timer_json_field("status")
     timer_rows = await db.fetchall(
         f"SELECT session_id, state_key, value_json FROM {t.session_runtime_state} "
-        f"WHERE state_key LIKE 'timer:%' ORDER BY session_id ASC, state_key ASC LIMIT 200"
+        f"WHERE state_key LIKE 'timer:%' AND {status_expr} IN ('armed', 'firing') "
+        f"ORDER BY session_id ASC, state_key ASC LIMIT 200"
     )
     active_timers: list[dict[str, Any]] = []
     for r in timer_rows:
@@ -411,7 +421,7 @@ async def inspect_store(
 ) -> dict[str, Any]:
     """Open ``dsn`` in strict ``SchemaPolicy.VERIFY`` mode and return a read-only inspection dict."""
     _check_local_sqlite_exists(dsn)
-    store = await open_store(dsn, table_prefix=table_prefix, schema=SchemaPolicy.VERIFY)
+    store = await open_store(dsn, table_prefix=table_prefix, schema=SchemaPolicy.VERIFY, read_only=True)
     try:
         return await inspect_store_instance(
             store,

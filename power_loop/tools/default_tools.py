@@ -1689,14 +1689,37 @@ def run_grep(
         return f"Error: {e}"
 
 
+def _session_allowed_skills(runtime_ctx: Any) -> set[str] | None:
+    from collections.abc import Mapping
+
+    loop = getattr(runtime_ctx, "loop", None)
+    if loop is None:
+        return None
+    wctx = getattr(loop, "_runtime_worker_context", None)
+    desc = getattr(wctx, "descriptor", None) if wctx is not None else None
+    cfg = getattr(desc, "config", None) if desc is not None else None
+    raw_skills = None
+    if isinstance(cfg, Mapping):
+        raw_skills = cfg.get("skills")
+        if raw_skills is None and isinstance(cfg.get("child_spec"), Mapping):
+            raw_skills = cfg["child_spec"].get("skills")
+    if isinstance(raw_skills, (list, tuple)):
+        return {s.strip() for s in raw_skills if isinstance(s, str) and s.strip()}
+    return None
+
+
 def run_load_skill(name: str) -> str:
+    clean_name = (name or "").strip()
     runtime_ctx = get_tool_runtime_context()
+    allowed_skills = _session_allowed_skills(runtime_ctx)
+    if allowed_skills is not None and clean_name not in allowed_skills:
+        return f"Error: Skill '{clean_name}' is not allowed in this session."
     skills_dir = getattr(runtime_ctx.config, "skills_dir", None) if runtime_ctx.config is not None else None
     if skills_dir:
         from power_loop.runtime.skills import SkillLoader
 
-        return SkillLoader(skills_dir).get_content(name)
-    return get_default_loader().get_content(name)
+        return SkillLoader(skills_dir).get_content(clean_name)
+    return get_default_loader().get_content(clean_name)
 
 
 #: same for one foreground ``bash`` command (6.44.0): a timeout kills what it started

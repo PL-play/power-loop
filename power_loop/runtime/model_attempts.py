@@ -5,6 +5,7 @@ _TOKENS = (
     "total_tokens",
     "reasoning_tokens",
     "prompt_cached_tokens",
+    "prompt_cache_creation_tokens",
     "prompt_cache_miss_tokens",
     "prompt_image_tokens",
     "prompt_audio_tokens",

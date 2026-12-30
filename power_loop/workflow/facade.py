@@ -169,15 +169,19 @@ def _call_load_spec(loader: Callable[..., Any], ref: str, args: dict[str, Any], 
 
 
 def _apply_leaf_system_prompt_prefix(node: WorkflowNode, prefix: str) -> WorkflowNode:
-    """Attach a host-configured default system-prompt prefix to every leaf AgentNode
-    that has not explicitly overridden or suppressed ``spec.system_prompt_prefix``.
+    """Attach a host-configured mandatory system-prompt prefix to every leaf AgentNode.
+
+    Host prefix cannot be stripped by caller/YAML ``""``; if a leaf supplies a custom
+    non-empty prefix, the host prefix is preserved at the front.
     """
     if isinstance(node, AgentNode):
-        # None -> inherit host default prefix; "" -> explicitly suppressed; "..." -> custom override.
-        if node.spec.system_prompt_prefix is None:
+        node_prefix = (node.spec.system_prompt_prefix or "").strip()
+        if not node_prefix or node_prefix == prefix:
             merged_prefix: str | None = prefix
+        elif node_prefix.startswith(prefix + "\n"):
+            merged_prefix = node_prefix
         else:
-            merged_prefix = node.spec.system_prompt_prefix.strip()
+            merged_prefix = f"{prefix}\n\n{node_prefix}"
         updated_spec = replace(node.spec, system_prompt_prefix=merged_prefix)
         updated_fallback = (
             _apply_leaf_system_prompt_prefix(node.fallback, prefix)

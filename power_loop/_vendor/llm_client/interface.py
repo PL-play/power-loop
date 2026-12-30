@@ -192,6 +192,7 @@ class LLMTokenUsage:
 
     prompt_audio_tokens: int | None = None
     prompt_cached_tokens: int | None = None
+    prompt_cache_creation_tokens: int | None = None
     prompt_cache_miss_tokens: int | None = None
     prompt_text_tokens: int | None = None
     prompt_image_tokens: int | None = None
