@@ -36,6 +36,10 @@ class HookPoint(str, Enum):
     SUBAGENT_SPAWNED = "subagent.spawned"
     SUBAGENT_SETTLED = "subagent.settled"
     SUBAGENT_SIGNALED = "subagent.signaled"
+    WORKFLOW_BEFORE_RUN = "workflow.before_run"
+    WORKFLOW_STARTED = "workflow.started"
+    WORKFLOW_SETTLED = "workflow.settled"
+    WORKFLOW_SIGNALED = "workflow.signaled"
 
 
 class HookDirective(str, Enum):

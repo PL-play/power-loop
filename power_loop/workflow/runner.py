@@ -15,11 +15,12 @@ from __future__ import annotations
 
 import asyncio
 import json
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from types import SimpleNamespace
 from typing import Any
 
-from power_loop.agent.runtime_store import ChildSpec, InputRecord, now_ms
+from power_loop.agent.runtime_store import ChildSpec, InputRecord, _is_deadlock, _is_qrow_active, now_ms
 from power_loop.agent.runtime_types import (
     CapacityError,
     InputRef,
@@ -72,6 +73,11 @@ async def submit(
     options=None,
     parent=None,
     note: str | None = None,
+    tool_exclude: Sequence[str] | None = None,
+    allowed_skills: Sequence[str] | None = None,
+    sync_wait: Mapping[str, Any] | None = None,
+    defer_wake: bool = False,
+    owner_epoch: int | None = None,
 ):
     """Create only the independent driver and its frozen start input."""
     del parent
@@ -111,6 +117,12 @@ async def submit(
         "allowed_tools": plain(options.tools),
         "options": plain(options),
     }
+    if tool_exclude:
+        clean_exclude = sorted({str(t).strip() for t in tool_exclude if str(t).strip()})
+        if clean_exclude:
+            wf_entry["tool_exclude"] = clean_exclude
+    if allowed_skills is not None:
+        wf_entry["allowed_skills"] = list(allowed_skills)
     clean_note = note.strip() if isinstance(note, str) and note.strip() else None
     if clean_note is not None:
         wf_entry["note"] = clean_note
@@ -142,7 +154,7 @@ async def submit(
     }
     if clean_note is not None:
         saved["note"] = clean_note
-    await port.create_workflow_session(
+    _, _, receipt = await port.create_workflow_session(
         descriptor,
         parent=target,
         actor=actor,
@@ -152,20 +164,25 @@ async def submit(
         result_kind="workflow_result",
         cancel_propagation="independent",
         run_journal=saved,
+        owner_epoch=owner_epoch,
+        sync_wait=sync_wait,
     )
-    await client._notify(driver, start.message_id, start, ["work", "activation"])
-    if client.wake_transport is not None:
-        try:
-            await client.wake_transport.publish_wake(driver.session_id)
-        except Exception:
-            pass
-    return WorkflowRunHandle(client, actor, driver, start)
+    if not defer_wake:
+        await client._notify(driver, start.message_id, start, ["work", "activation"])
+        if client.wake_transport is not None:
+            try:
+                await client.wake_transport.publish_wake(driver.session_id)
+            except Exception:
+                pass
+    return WorkflowRunHandle(client, actor, driver, start, newly_created=bool(receipt.newly_accepted))
 
 
 class WorkflowRunHandle:
     """The complete durable handle: driver TargetRef, start InputRef and run alias."""
 
-    def __init__(self, client, actor, target: TargetRef, input_ref: InputRef):
+    def __init__(
+        self, client, actor, target: TargetRef, input_ref: InputRef, *, newly_created: bool = True,
+    ):
         if input_ref.message_id is None or (input_ref.store_id, input_ref.session_id) != (
             target.store_id, target.session_id
         ):
@@ -173,6 +190,7 @@ class WorkflowRunHandle:
         self.client, self.actor = client, actor
         self.target, self.input_ref = target, input_ref
         self.run_id = input_ref.message_id
+        self.newly_created = bool(newly_created)
 
     async def wait(self, *, deadline_ms=None):
         result = await self.client.wait(self.input_ref, actor=self.actor, deadline_ms=deadline_ms)
@@ -235,6 +253,74 @@ class DurableExecutor:
         self._remote_wake_pending = False
         self._is_recovery = bool(is_recovery)
         self._last_polled_id = 0
+        # Design 299 P1-3: leaves promoted into worker._awaited_children while driver is awaited.
+        self._promoted_leaves: dict[str, asyncio.Task | None] = {}
+        self._live_leaf_refcounts: dict[str, int] = {}
+
+    def _register_leaf_priority(self, leaf_sid: str) -> None:
+        live_map = getattr(self.worker, "_driver_live_leaves", None)
+        if live_map is not None:
+            live_map.setdefault(self.ctx.session_id, set()).add(leaf_sid)
+        self._live_leaf_refcounts[leaf_sid] = self._live_leaf_refcounts.get(leaf_sid, 0) + 1
+        awaited_children = getattr(self.worker, "_awaited_children", None)
+        if awaited_children is None or awaited_children.get(self.ctx.session_id, 0) <= 0:
+            return
+        if leaf_sid in self._promoted_leaves:
+            return
+        awaited_children[leaf_sid] = awaited_children.get(leaf_sid, 0) + 1
+        driver_handoffs = getattr(self.worker, "_driver_awaited_handoffs", None)
+        handoff_task = (
+            driver_handoffs.get(self.ctx.session_id)
+            if driver_handoffs is not None
+            else None
+        ) or getattr(self.worker, "_awaited_handoffs", {}).get(self.ctx.session_id)
+        if not getattr(self.worker, "_closing", False) and leaf_sid not in self.worker._active:
+            self.worker._pending.pop(leaf_sid, None)
+            self.worker._ready_awaited.setdefault(leaf_sid, now_ms())
+            if handoff_task is not None and leaf_sid not in self.worker._awaited_handoffs:
+                self.worker._awaited_handoffs[leaf_sid] = handoff_task
+                self._promoted_leaves[leaf_sid] = handoff_task
+            else:
+                self._promoted_leaves[leaf_sid] = None
+            wake = getattr(self.worker, "_wake", None)
+            if wake is not None:
+                wake.set()
+        else:
+            self._promoted_leaves[leaf_sid] = None
+
+    def _unregister_leaf_priority(self, leaf_sid: str) -> None:
+        rem = self._live_leaf_refcounts.get(leaf_sid, 0) - 1
+        if rem > 0:
+            self._live_leaf_refcounts[leaf_sid] = rem
+            return
+        self._live_leaf_refcounts.pop(leaf_sid, None)
+        live_map = getattr(self.worker, "_driver_live_leaves", None)
+        if live_map is not None:
+            s = live_map.get(self.ctx.session_id)
+            if s is not None:
+                s.discard(leaf_sid)
+                if not s:
+                    live_map.pop(self.ctx.session_id, None)
+        if leaf_sid not in self._promoted_leaves:
+            return
+        handoff_task = self._promoted_leaves.pop(leaf_sid)
+        handoffs = getattr(self.worker, "_awaited_handoffs", None)
+        if handoffs is not None and handoff_task is not None and handoffs.get(leaf_sid) is handoff_task:
+            handoffs.pop(leaf_sid, None)
+        awaited_children = getattr(self.worker, "_awaited_children", None)
+        if awaited_children is not None:
+            count = awaited_children.get(leaf_sid, 0) - 1
+            if count <= 0:
+                awaited_children.pop(leaf_sid, None)
+                still_queued = self.worker._ready_awaited.pop(leaf_sid, None) is not None
+                if (
+                    still_queued
+                    and not getattr(self.worker, "_closing", False)
+                    and leaf_sid not in self.worker._active
+                ):
+                    self.worker._activate(leaf_sid)
+            else:
+                awaited_children[leaf_sid] = count
 
     async def _load_nodes(self, reader=None):
         """Called under the local journal lock; facts belong only to this executor."""
@@ -318,6 +404,29 @@ class DurableExecutor:
             spec.tools if spec.tools is not None else available,
             "workflow_node", registry=self.env.tool_registry,
         )
+        # Design 299 / Spec 09 §2.5 #4 (P1-NEW-2): clamp AND propagate frozen allowed_skills ceiling
+        # onto leaf descriptors (even when parent descriptor and job spec omit `skills`, Fail-Closed `[]`
+        # or explicit ceiling list MUST be inherited onto the leaf).
+        desc_cfg = self.ctx.descriptor.config
+        wf_cfg = desc_cfg.get("workflow") if isinstance(desc_cfg, Mapping) else None
+        raw_tool_exclude = wf_cfg.get("tool_exclude") if isinstance(wf_cfg, Mapping) else None
+        if isinstance(raw_tool_exclude, (list, tuple)) and raw_tool_exclude:
+            excluded_set = {str(t).strip() for t in raw_tool_exclude if str(t).strip()}
+            if excluded_set:
+                tools = [t for t in tools if t not in excluded_set]
+        raw_allowed_skills = wf_cfg.get("allowed_skills") if isinstance(wf_cfg, Mapping) else None
+        child_spec_payload = plain(request.spec) if isinstance(request.spec, Mapping) else request.spec
+        allowed_skills_list: list[str] | None = None
+        if isinstance(raw_allowed_skills, (list, tuple)):
+            allowed_skills_list = sorted({str(s).strip() for s in raw_allowed_skills if str(s).strip()})
+            allowed_skill_set = set(allowed_skills_list)
+            if isinstance(child_spec_payload, dict):
+                if isinstance(child_spec_payload.get("skills"), (list, tuple)):
+                    child_spec_payload["skills"] = [
+                        s for s in child_spec_payload["skills"] if str(s).strip() in allowed_skill_set
+                    ]
+                else:
+                    child_spec_payload["skills"] = list(allowed_skills_list)
         options = RequestOptions(
             tools=tuple(tools),
             **{
@@ -328,15 +437,24 @@ class DurableExecutor:
                 )
             },
         )
+        base_cfg = {
+            key: value for key, value in plain(self.ctx.descriptor.config).items()
+            if key != "workflow"
+        }
+        if allowed_skills_list is not None:
+            allowed_skill_set = set(allowed_skills_list)
+            if isinstance(base_cfg.get("skills"), (list, tuple)):
+                base_cfg["skills"] = [
+                    s for s in base_cfg["skills"] if str(s).strip() in allowed_skill_set
+                ]
+            else:
+                base_cfg["skills"] = list(allowed_skills_list)
         return replace(
             self.ctx.descriptor,
             kind="agent",
             config={
-                **{
-                    key: value for key, value in plain(self.ctx.descriptor.config).items()
-                    if key != "workflow"
-                },
-                "child_spec": request.spec,
+                **base_cfg,
+                "child_spec": child_spec_payload,
                 "child_options": plain(options),
                 "workflow_node": {
                     "workflow_run_id": self.run_id,
@@ -459,6 +577,11 @@ class DurableExecutor:
                         task.cancel()
                 await asyncio.gather(*tasks, return_exceptions=True)
                 raise
+        for leaf_sid in list(self._live_leaf_refcounts):
+            self._live_leaf_refcounts[leaf_sid] = 1
+            self._unregister_leaf_priority(leaf_sid)
+        for leaf_sid in list(self._promoted_leaves):
+            self._unregister_leaf_priority(leaf_sid)
 
     async def _enqueue_leaf_create(
         self, key: str, request, target: TargetRef, start: InputRef,
@@ -561,7 +684,10 @@ class DurableExecutor:
             for b in cm.preclaimed:
                 if b.target.session_id in live_sids:
                     handled_sids.add(b.target.session_id)
+                    # POST-299-P1-10: dispatch_claimed FIRST so preclaimed leaves aren't self-blocked
+                    # by our own _ready_awaited entry; only promote into _ready_awaited if queued.
                     self.worker.dispatch_claimed(b)
+                    self._register_leaf_priority(b.target.session_id)
             spec_by_sid = {item.target.session_id: item for item in live_items}
             for qt in cm.queued_targets:
                 await _cancel_newly_cancelled()
@@ -569,6 +695,9 @@ class DurableExecutor:
                 if it is None or it.target.session_id in cancelled_sids:
                     continue
                 handled_sids.add(qt.session_id)
+                # Design 299 P1-1: promote AFTER create_many commits so preclaim fusion is preserved
+                # and _dispatch never claims a non-existent session.
+                self._register_leaf_priority(qt.session_id)
                 await self.client._notify(qt, it.start.message_id, it.start, ["work", "activation"])
                 if self.client.wake_transport is not None:
                     try:
@@ -580,6 +709,7 @@ class DurableExecutor:
                     await _cancel_newly_cancelled()
                     if item.target.session_id in cancelled_sids or item.target.session_id in handled_sids:
                         continue
+                    self._register_leaf_priority(item.target.session_id)
                     await self.client._notify(
                         item.target, item.start.message_id, item.start, ["work", "activation"],
                     )
@@ -681,9 +811,12 @@ class DurableExecutor:
                 max_rounds=max_rounds, _with_activation=True,
             )
         if batch is not None:
+            # POST-299-P1-10: dispatch_claimed FIRST, then register priority if not immediately active.
             self.worker.dispatch_claimed(batch)
+            self._register_leaf_priority(target.session_id)
             return
         if receipt.state == "accepted" and activate:
+            self._register_leaf_priority(target.session_id)
             await self.client._notify(target, start.message_id, start, ["work", "activation"])
             if self.client.wake_transport is not None:
                 try:
@@ -840,25 +973,35 @@ class DurableExecutor:
         if saved is None:
             descriptor = self._descriptor(request)
             if not is_continuation:
-                saved = await self._enqueue_leaf_create(
-                    key, request, target, start, request_hash, descriptor,
-                )
+                try:
+                    saved = await self._enqueue_leaf_create(
+                        key, request, target, start, request_hash, descriptor,
+                    )
+                except BaseException:
+                    self._unregister_leaf_priority(target.session_id)
+                    raise
             else:
-                cont_max_rounds = request.spec.get("max_rounds") if request.continuation > 0 else None
-                await self._send_leaf_continuation(target, start, request.body, max_rounds=cont_max_rounds)
-                async with self._journal_lock:
-                    saved = self._nodes.get(key)
-                    if saved is not None and saved["request_hash"] != request_hash:
-                        raise RuntimeRequestError("request_conflict", "workflow dispatch input changed")
-                    if saved is None:
-                        self._check_capacity(key)
-                        saved = self._build_node_entry(request, target, start, request_hash)
-                        async with self.port.db.transaction() as tx:
-                            await self._check_owner(tx)
-                            await journal.put(self.port.store, tx, self.ctx.session_id, key, saved)
-                        self._publish_node(key, saved)
+                try:
+                    cont_max_rounds = request.spec.get("max_rounds") if request.continuation > 0 else None
+                    await self._send_leaf_continuation(target, start, request.body, max_rounds=cont_max_rounds)
+                    async with self._journal_lock:
+                        saved = self._nodes.get(key)
+                        if saved is not None and saved["request_hash"] != request_hash:
+                            raise RuntimeRequestError("request_conflict", "workflow dispatch input changed")
+                        if saved is None:
+                            self._check_capacity(key)
+                            saved = self._build_node_entry(request, target, start, request_hash)
+                            async with self.port.db.transaction() as tx:
+                                await self._check_owner(tx)
+                                await journal.put(self.port.store, tx, self.ctx.session_id, key, saved)
+                            self._publish_node(key, saved)
+                except BaseException:
+                    self._unregister_leaf_priority(target.session_id)
+                    raise
 
         if saved.get("result") is None:
+            if target.session_id not in self._live_leaf_refcounts:
+                self._register_leaf_priority(target.session_id)
             use_resident_waiter = self._waiter_q is not None and "wait" not in vars(self.client)
             try:
                 if use_resident_waiter:
@@ -882,6 +1025,10 @@ class DurableExecutor:
                 # already stopped all active leaves in 1 atomic DB transaction (0 redundant SQL!).
                 await self._cancel_leaf_if_needed(target)
                 raise
+            finally:
+                self._unregister_leaf_priority(target.session_id)
+        elif target.session_id in self._live_leaf_refcounts:
+            self._unregister_leaf_priority(target.session_id)
 
         assert self._nodes is not None
         raw = dict(saved["result"])
@@ -1160,7 +1307,7 @@ async def _prepare_explicit(worker, ctx, saved, origin, options, *, requeue_ids:
             if prev is None or attempt >= prev[0]:
                 resume_sessions[route_key] = (attempt, entry["session_id"])
     revision = int(saved.get("execution_revision", 0)) + 1
-    continuation = {
+    continuation: dict[str, Any] = {
         "attempt_offsets": offsets,
         "resume_sessions": {k: v[1] for k, v in resume_sessions.items()},
         "body_overrides": {options["node_id"]: options["message"]},
@@ -1168,6 +1315,9 @@ async def _prepare_explicit(worker, ctx, saved, origin, options, *, requeue_ids:
         "invalidated": sorted(plan.invalidated),
         "revision": revision,
     }
+    raw_resume_meta = options.get("resume_meta") if isinstance(options, Mapping) else None
+    if isinstance(raw_resume_meta, Mapping) and raw_resume_meta:
+        continuation["resume_meta"] = dict(raw_resume_meta)
     cancelled_batch = None
     undeliverables: list[tuple[Any, str, Any, str, str]] = []
     driver_events_out: list[tuple[str, str, dict[str, Any]]] = []
@@ -1279,6 +1429,18 @@ async def _complete_driver(
         }
         batch_for_final = replace(batch_for_final, result_route=new_route)
 
+    prev_resume_meta = (
+        (saved.get("continuation") or {}).get("resume_meta")
+        if isinstance(saved.get("continuation"), Mapping)
+        else None
+    )
+    final_continuation = (
+        {"resume_meta": dict(prev_resume_meta)}
+        if isinstance(prev_resume_meta, Mapping) and prev_resume_meta
+        else {}
+    )
+    settled_info: dict[str, Any] = {}
+
     async def _driver_tx_hook(tx, info):
         eff_status = info["effective_status"]
         eff_cby = info["effective_cancel_by"] if eff_status == "cancelled" else None
@@ -1290,6 +1452,18 @@ async def _complete_driver(
             agg_final["cancel_by"] = eff_cby
         elif agg_final.get("cancel_by") != eff_cby:
             agg_final["cancel_by"] = eff_cby
+        settled_info["status"] = eff_status
+        settled_info["cancel_by"] = eff_cby
+        settled_info["error"] = (
+            info.get("effective_error")
+            if info.get("effective_error") is not None
+            else (None if eff_status == "completed" else error)
+        )
+        settled_info["error_code"] = (
+            info.get("effective_error_code")
+            if info.get("effective_error_code") is not None
+            else (None if eff_status == "completed" else (eff_status if eff_status == "cancelled" else error_code))
+        )
         saved.update(
             status=agg_final["status"],
             cancel_by=eff_cby,
@@ -1297,7 +1471,7 @@ async def _complete_driver(
             result_seq=info["result_seq"],
             aggregate_delivered=True,
             aggregate_delivered_at=info["database_now"] or now_ms(),
-            continuation={},
+            continuation=final_continuation,
             last_input_ref=plain(origin.ref),
         )
         await journal.put(port.store, tx, ctx.session_id, journal.run_key(saved["run_id"]), saved)
@@ -1324,7 +1498,7 @@ async def _complete_driver(
                 )
         return {"structured_output": agg_final, "result_json": agg_final}
 
-    return await port.final(
+    final_batch = await port.final(
         batch_for_final,
         consumed=ctx.batch.input_refs if consumed is None else consumed,
         status=status,
@@ -1342,6 +1516,31 @@ async def _complete_driver(
         write_driver_message=True,
         tx_hook=_driver_tx_hook,
     )
+    from power_loop.agent.runtime_worker import WorkflowDriverSettledEvent
+
+    desc_cfg = ctx.descriptor.config
+    wf_cfg = desc_cfg.get("workflow") if isinstance(desc_cfg, Mapping) else None
+    wf_spec = wf_cfg.get("spec") if isinstance(wf_cfg, Mapping) else None
+    wf_name = wf_spec.get("name") if isinstance(wf_spec, Mapping) and isinstance(wf_spec.get("name"), str) else None
+    started_at = int(saved.get("attempt_started_at_ms") or saved.get("created_at_ms") or now_ms())
+    await worker._notify_workflow_driver_settled(
+        WorkflowDriverSettledEvent(
+            store_id=ctx.store_id,
+            parent_session_id=ctx.parent_session_id,
+            driver_session_id=ctx.session_id,
+            run_id=str(saved["run_id"]),
+            name=wf_name,
+            status=str(settled_info.get("status") or status),
+            error=settled_info.get("error"),
+            error_code=settled_info.get("error_code"),
+            cancel_by=settled_info.get("cancel_by"),
+            is_resume=(root_id != ctx.batch.start_input_message_id),
+            send_index=int(ctx.send_index),
+            duration_ms=max(0, now_ms() - started_at),
+            descriptor=ctx.descriptor,
+        )
+    )
+    return final_batch
 
 
 async def _execute_driver_graph(
@@ -1615,6 +1814,25 @@ async def run_driver(worker, ctx, env):
             worker, ctx, saved, resume_origin_0, resume_opts_0, requeue_ids=deferred_formal_ids,
         )
         if cancelled_batch is not None:
+            from power_loop.agent.runtime_worker import WorkflowDriverSettledEvent
+
+            await worker._notify_workflow_driver_settled(
+                WorkflowDriverSettledEvent(
+                    store_id=ctx.store_id,
+                    parent_session_id=ctx.parent_session_id,
+                    driver_session_id=ctx.session_id,
+                    run_id=str(run_id),
+                    name=spec.name,
+                    status="cancelled",
+                    error=ctx.stop.reason or "cancelled",
+                    error_code="cancelled",
+                    cancel_by=ctx.cancel_by or ctx.batch.cancel_by or "user",
+                    is_resume=True,
+                    send_index=int(ctx.send_index),
+                    duration_ms=0,
+                    descriptor=ctx.descriptor,
+                )
+            )
             return cancelled_batch
     elif deferred_formal_ids:
         if getattr(ctx, "ownership", None) is not None and ctx.ownership.lost:
@@ -1640,6 +1858,25 @@ async def run_driver(worker, ctx, env):
                 )
         if cancelled_batch is not None:
             await _flush_cancelled_driver_post_commit(port, undeliverables, driver_events_out)
+            from power_loop.agent.runtime_worker import WorkflowDriverSettledEvent
+
+            await worker._notify_workflow_driver_settled(
+                WorkflowDriverSettledEvent(
+                    store_id=ctx.store_id,
+                    parent_session_id=ctx.parent_session_id,
+                    driver_session_id=ctx.session_id,
+                    run_id=str(run_id),
+                    name=spec.name,
+                    status="cancelled",
+                    error=ctx.stop.reason or "cancelled",
+                    error_code="cancelled",
+                    cancel_by=ctx.cancel_by or ctx.batch.cancel_by or "user",
+                    is_resume=(resume_origin_0.ref.message_id != run_id),
+                    send_index=int(ctx.send_index),
+                    duration_ms=0,
+                    descriptor=ctx.descriptor,
+                )
+            )
             return cancelled_batch
     if deferred_formal_ids:
         # Deferred resumes are already back in status='pending' (tracked by wake_pending_count),
@@ -1667,34 +1904,221 @@ async def run_driver(worker, ctx, env):
         port.unregister_driver_waiter(ctx.session_id)
 
 
-async def resume_run(client, target, *, node_id, message, message_id, actor):
-    """Start a new driver input and recompute only the selected dependency tail."""
+async def resume_run(
+    client,
+    target,
+    *,
+    node_id,
+    message,
+    message_id,
+    actor,
+    resume_meta: Mapping[str, Any] | None = None,
+    sync_wait: Mapping[str, Any] | None = None,
+    defer_wake: bool = False,
+):
+    """Atomically validate and enqueue a workflow resume input inside one locked transaction."""
     port = client.inputs
-    session = await port.authorize(port.db, target, actor)
-    if session["session_kind"] != "workflow_driver":
-        raise RuntimeRequestError("not_found")
-    run_id = session["start_input_message_id"]
-    saved = await journal.get(port.store, port.db, target.session_id, journal.run_key(run_id))
-    if saved is None or not saved.get("aggregate_delivered"):
-        raise RuntimeRequestError("target_not_resumable", "Use send for a running leaf.")
-    descriptor = RuntimeDescriptor(**json.loads(session["descriptor_json"]))
-    spec = WorkflowSpec.from_json(plain(descriptor.config["workflow"]["spec"]))
-    from .continuation import plan_continuation
+    # Pre-check authorization first (preserves authorization-before-journal guarantee & mock ports).
+    await port.authorize(port.db, target, actor)
 
-    plan_continuation(spec, node_id)
-    if spec.budget:
-        from .result import SharedBudget
+    if resume_meta is not None and not isinstance(resume_meta, Mapping):
+        raise RuntimeRequestError("invalid_options", "resume_meta must be a mapping")
+    resume_payload: dict[str, Any] = {"node_id": node_id, "message": message}
+    if resume_meta:
+        resume_payload["resume_meta"] = dict(resume_meta)
+    body = {"workflow_resume": resume_payload}
 
-        budget = SharedBudget(
-            spec.budget.max_tokens, stop_at_remaining_pct=spec.budget.stop_at_remaining_pct,
+    ref, digest, content, meta, content_bytes, _wake_int, _reply_sid, _reply_rk = (
+        port._validate_accept_args(
+            target, body, message_id=message_id, priority="normal", kind="user",
+            wake=True, reply_route=None, public=True,
         )
-        budget.commit((saved.get("result") or {}).get("usage") or {})
-        if not budget.can_spawn():
-            raise RuntimeRequestError("budget_exceeded", "The cumulative workflow budget is exhausted.")
-    receipt = await client.send(
-        target,
-        {"workflow_resume": {"node_id": node_id, "message": message}},
-        message_id=message_id,
-        actor=actor,
     )
-    return WorkflowRunHandle(client, actor, target, receipt.input_ref)
+
+    from .continuation import plan_continuation
+    from .result import SharedBudget
+
+    newly_created = False
+    should_wake = False
+
+    for attempt in range(4):
+        try:
+            async with port.db.transaction() as tx:
+                try:
+                    state = await port.db.dialect.lock_state(tx, port.s, target.session_id)
+                except ValueError:
+                    raise RuntimeRequestError("not_found") from None
+                await port._authorize_known(tx, target, actor, state)
+                if state["session_kind"] != "workflow_driver":
+                    raise RuntimeRequestError("not_found")
+
+                # 1. Idempotency check first (safe retry even if driver already started/settled)
+                existing_q = await tx.fetchone(
+                    f"SELECT item_id, status, wake, terminal_status, delivered_send_index, request_hash "
+                    f"FROM {port.q} WHERE session_id=? AND item_id=?",
+                    (target.session_id, message_id),
+                )
+                if existing_q is not None:
+                    if existing_q["request_hash"] != digest:
+                        raise RuntimeRequestError(
+                            "request_conflict",
+                            "workflow resume message_id reused with a different payload",
+                        )
+                    exec_state = str(state["execution_state"])
+                    cur_si = int(state["send_index"])
+                    if sync_wait is not None and _is_qrow_active(
+                        existing_q, exec_state=exec_state, send_index=cur_si,
+                    ):
+                        raw_sw = (
+                            {"message_id": message_id, **sync_wait}
+                            if "message_id" not in sync_wait
+                            else sync_wait
+                        )
+                        _, next_route = await port._merge_sync_wait_into_route_tx(
+                            tx,
+                            target.session_id,
+                            state["result_route_json"],
+                            raw_sw,
+                            None,
+                            ref,
+                            exec_state=exec_state,
+                            send_index=cur_si,
+                        )
+                        await tx.execute(
+                            f"UPDATE {port.s} SET result_route_json=?,updated_at=? WHERE session_id=?",
+                            (next_route, await port._db_now(tx), target.session_id),
+                        )
+                    newly_created = False
+                    should_wake = exec_state == "queued"
+                    break
+
+                # 2. Enforce open + idle + wake_pending_count==0 + aggregate_delivered under locked row.
+                # Passive wake=0 rows (e.g. cancelled leaf workflow_node_result) do NOT block resume (P0-2).
+                if state["lifecycle"] == "suspended":
+                    raise RuntimeRequestError("session_suspended")
+                if state["lifecycle"] != "open":
+                    raise RuntimeRequestError("session_closed")
+                if state["execution_state"] != "idle" or int(state["wake_pending_count"] or 0) > 0:
+                    raise RuntimeRequestError(
+                        "target_not_resumable",
+                        "Workflow is currently running or has pending waking inputs; use send for a running leaf.",
+                    )
+                if (
+                    port.inbox_item_limit <= 0
+                    or content_bytes > port.inbox_byte_limit
+                    or int(state["pending_count"] or 0) >= port.inbox_item_limit
+                    or int(state["pending_bytes"] or 0) + content_bytes > port.inbox_byte_limit
+                ):
+                    raise CapacityError()
+                run_id = state["start_input_message_id"]
+                saved = await journal.get(port.store, tx, target.session_id, journal.run_key(run_id))
+                if saved is None or not saved.get("aggregate_delivered"):
+                    raise RuntimeRequestError("target_not_resumable", "Use send for a running leaf.")
+
+                descriptor = RuntimeDescriptor(**json.loads(state["descriptor_json"]))
+                spec = WorkflowSpec.from_json(plain(descriptor.config["workflow"]["spec"]))
+                plan_continuation(spec, node_id)
+                if spec.budget:
+                    budget = SharedBudget(
+                        spec.budget.max_tokens,
+                        stop_at_remaining_pct=spec.budget.stop_at_remaining_pct,
+                    )
+                    budget.commit((saved.get("result") or {}).get("usage") or {})
+                    if not budget.can_spawn():
+                        raise RuntimeRequestError(
+                            "budget_exceeded", "The cumulative workflow budget is exhausted.",
+                        )
+
+                db_now = await port._db_now(tx)
+                next_route_json: str | None = None
+                if sync_wait is not None:
+                    raw_sw = (
+                        {"message_id": message_id, **sync_wait}
+                        if "message_id" not in sync_wait
+                        else sync_wait
+                    )
+                    _, next_route_json = await port._merge_sync_wait_into_route_tx(
+                        tx,
+                        target.session_id,
+                        state["result_route_json"],
+                        raw_sw,
+                        None,
+                        ref,
+                        exec_state=str(state["execution_state"]),
+                        send_index=int(state["send_index"]),
+                    )
+                else:
+                    # Async resume: mark non-root parent has_async_waits=True (deep-first lock order!)
+                    parent_sid = state["parent_session_id"]
+                    if parent_sid:
+                        try:
+                            parent_row = await port.db.dialect.lock_state(tx, port.s, parent_sid)
+                        except ValueError:
+                            parent_row = None
+                        if parent_row is not None:
+                            await port._mark_session_has_async_waits_tx(
+                                tx, parent_row, mark_async_waits=True, mark_children=True,
+                            )
+
+                next_inbox_ver = int(state["inbox_version"] or 0) + 1
+                next_wake_seq = int(state["wake_inbox_seq"] or 0) + 1
+                await tx.execute(
+                    f"INSERT INTO {port.q} ("
+                    "session_id,item_id,inbox_version,kind,priority,wake,status,"
+                    "reply_to_session_id,reply_result_kind,content_json,content_bytes,"
+                    "meta_json,request_hash,result_kind,created_at,expires_at) "
+                    "VALUES (?,?,?,'user','normal',1,'pending',NULL,NULL,?,?,?,?,NULL,?,NULL)",
+                    (
+                        target.session_id, message_id, next_inbox_ver,
+                        content, content_bytes, meta, digest, db_now,
+                    ),
+                )
+                if next_route_json is not None:
+                    await tx.execute(
+                        f"UPDATE {port.s} SET execution_state='queued',"
+                        "cancel_by=NULL,cancel_reason=NULL,"
+                        "inbox_version=?,wake_inbox_seq=?,"
+                        "wake_pending_count=wake_pending_count+1,"
+                        "pending_count=pending_count+1,"
+                        "pending_bytes=pending_bytes+?,"
+                        "result_route_json=?,updated_at=? WHERE session_id=?",
+                        (
+                            next_inbox_ver, next_wake_seq, content_bytes,
+                            next_route_json, db_now, target.session_id,
+                        ),
+                    )
+                else:
+                    await tx.execute(
+                        f"UPDATE {port.s} SET execution_state='queued',"
+                        "cancel_by=NULL,cancel_reason=NULL,"
+                        "inbox_version=?,wake_inbox_seq=?,"
+                        "wake_pending_count=wake_pending_count+1,"
+                        "pending_count=pending_count+1,"
+                        "pending_bytes=pending_bytes+?,"
+                        "updated_at=? WHERE session_id=?",
+                        (
+                            next_inbox_ver, next_wake_seq, content_bytes,
+                            db_now, target.session_id,
+                        ),
+                    )
+                newly_created = True
+                should_wake = True
+            break
+        except (RuntimeRequestError, SessionLeaseLost):
+            raise
+        except Exception as exc:
+            if attempt < 3 and _is_deadlock(port._dialect, exc):
+                await asyncio.sleep(0.005 * (attempt + 1))
+                continue
+            raise
+    else:
+        raise RuntimeRequestError("store_commit_unknown", "resume_run retry exhausted")
+
+    if should_wake and not defer_wake:
+        await client._notify(target, message_id, ref, ["work", "activation"])
+        if client.wake_transport is not None:
+            try:
+                await client.wake_transport.publish_wake(target.session_id)
+            except Exception:
+                pass
+    return WorkflowRunHandle(client, actor, target, ref, newly_created=newly_created)

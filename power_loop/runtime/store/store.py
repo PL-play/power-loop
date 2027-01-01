@@ -2046,6 +2046,41 @@ class SessionStore:
         )
         return [_row_to_session(r) for r in rows]
 
+    async def list_workflow_drivers(
+        self,
+        parent_session_id: str,
+        *,
+        active_only: bool = False,
+        limit: int = 30,
+    ) -> list[dict[str, Any]]:
+        """Index-friendly direct workflow_driver lookup (Design 299 / Spec 09)."""
+        eff_limit = max(1, min(int(limit), 200))
+        active_clause = (
+            " AND lifecycle='open' AND (execution_state IN ('queued','running') OR wake_pending_count>0)"
+            if active_only
+            else ""
+        )
+        rows = await self._db.fetchall(
+            f"SELECT * FROM {self.t.sessions} "
+            f"WHERE parent_session_id=? AND session_kind='workflow_driver'{active_clause} "
+            "ORDER BY created_at DESC, session_id DESC LIMIT ?",
+            (parent_session_id, eff_limit),
+        )
+        return [dict(r) for r in rows]
+
+    async def get_workflow_driver_by_run_id(
+        self,
+        parent_session_id: str,
+        run_id: str,
+    ) -> dict[str, Any] | None:
+        row = await self._db.fetchone(
+            f"SELECT * FROM {self.t.sessions} "
+            "WHERE parent_session_id=? AND session_kind='workflow_driver' "
+            "AND start_input_message_id=? LIMIT 1",
+            (parent_session_id, run_id),
+        )
+        return dict(row) if row is not None else None
+
 
     # ── cross-process session leases ──────────────────────────────────────────
     #

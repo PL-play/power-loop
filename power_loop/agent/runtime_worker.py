@@ -9,7 +9,9 @@ periodic lease renewal.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import contextvars
+import inspect
 import json
 import logging
 import time
@@ -17,7 +19,7 @@ from asyncio import tasks as _asyncio_tasks
 from collections import deque
 from collections.abc import Mapping
 from contextlib import asynccontextmanager
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from typing import Any, cast
 
 from power_loop.contracts.events import AgentEventType
@@ -260,6 +262,7 @@ class _SessionExecution:
         self.messaged_targets: set[str] = set()
         self.hooks = None
         self.runtime_env = None
+        self.tool_registry = None
         self.output: asyncio.Queue = asyncio.Queue(maxsize=256)
         option_values = descriptor.config.get("child_options", descriptor.config)
         self.options = RequestOptions(**{
@@ -298,6 +301,25 @@ class _SessionExecution:
         )
 
 
+@dataclass(frozen=True)
+class WorkflowDriverSettledEvent:
+    """Authoritative post-commit event emitted strictly after a ``workflow_driver`` commits Final (Spec 09 §2.3)."""
+
+    store_id: str
+    parent_session_id: str | None
+    driver_session_id: str
+    run_id: str
+    name: str | None
+    status: str
+    error: str | None
+    error_code: str | None
+    cancel_by: str | None
+    is_resume: bool
+    send_index: int
+    duration_ms: int
+    descriptor: RuntimeDescriptor | None = None
+
+
 class RuntimeWorker:
     def __init__(self, runtime):
         self.runtime = runtime
@@ -309,6 +331,9 @@ class RuntimeWorker:
             on_local_claim_cancel=self._unnote_local_claim,
         )
         self._subscriptions, self._listeners = [], []
+        self._workflow_driver_settled_listeners: list[Any] = []
+        self._driver_live_leaves: dict[str, set[str]] = {}
+        self._driver_awaited_handoffs: dict[str, asyncio.Task] = {}
         self._bindings = []
         self._pending = {}
         self._ready_awaited: dict[str, int] = {}
@@ -386,6 +411,203 @@ class RuntimeWorker:
             self._build_backoff.pop(next(iter(self._build_backoff)))
         self._build_backoff[sid] = (attempts, time.monotonic() + delay, key)
         return attempts
+
+    def on_workflow_driver_settled(self, listener):
+        """Subscribe to post-commit ``workflow_driver`` settlement events; returns unsubscribe callable."""
+        self._workflow_driver_settled_listeners.append(listener)
+
+        def _unsubscribe() -> None:
+            try:
+                self._workflow_driver_settled_listeners.remove(listener)
+            except ValueError:
+                pass
+
+        return _unsubscribe
+
+    @staticmethod
+    def _driver_workflow_name(descriptor) -> str | None:
+        cfg = descriptor.config
+        if not isinstance(cfg, Mapping):
+            return None
+        wf_cfg = cfg.get("workflow")
+        if not isinstance(wf_cfg, Mapping):
+            return None
+        wf_spec = wf_cfg.get("spec")
+        if not isinstance(wf_spec, Mapping):
+            return None
+        raw = wf_spec.get("name")
+        return raw.strip() if isinstance(raw, str) and raw.strip() else None
+
+    async def _prepare_driver_terminal_batch(self, batch):
+        """Prepare transient deliver_start_ref and is_resume flag for abnormal workflow_driver termination (POST-299-P1-9)."""
+        if batch.descriptor.kind != "workflow_driver":
+            return batch, False
+        start_mid = batch.start_input_message_id
+        if start_mid and len(batch.input_refs) == 1 and batch.input_refs[0].message_id == start_mid:
+            return batch, False
+        resume_root_ref: InputRef | None = None
+        for ref in batch.input_refs:
+            rec = await self.inputs.input(self.inputs.db, ref)
+            if rec is None or rec.row["kind"] not in ("user", "workflow_continue"):
+                continue
+            try:
+                parsed = json.loads(rec.row["content_json"])
+            except Exception:
+                continue
+            root_rec = rec
+            has_resume = isinstance(parsed, dict) and isinstance(parsed.get("workflow_resume"), dict)
+            if (
+                rec.row["kind"] == "workflow_continue"
+                and isinstance(parsed, dict)
+                and isinstance(parsed.get("workflow_continue"), dict)
+                and isinstance(parsed["workflow_continue"].get("origin_input_ref"), dict)
+            ):
+                origin_ref = InputRef(**parsed["workflow_continue"]["origin_input_ref"])
+                loaded_root = await self.inputs.input(self.inputs.db, origin_ref)
+                if loaded_root is not None:
+                    root_rec = loaded_root
+                    try:
+                        root_parsed = json.loads(loaded_root.row["content_json"])
+                        if isinstance(root_parsed, dict) and isinstance(root_parsed.get("workflow_resume"), dict):
+                            has_resume = True
+                    except Exception:
+                        pass
+            if has_resume and root_rec.ref.message_id != start_mid:
+                resume_root_ref = root_rec.ref
+        if resume_root_ref is None:
+            return batch, False
+        if batch.result_route is not None:
+            new_route = {
+                **batch.result_route,
+                "input_ref": plain(resume_root_ref),
+            }
+            return replace(batch, result_route=new_route), True
+        return batch, True
+
+    def _make_driver_terminal_tx_hook(
+        self,
+        batch,
+        *,
+        status: str,
+        error: str | None,
+        cancel_by: str | None,
+        is_resume: bool = False,
+    ):
+        """Close open workflow:run:<run_id> journal atomically on unexpected driver failure/cancel (P1-5 / POST-299-P1-9)."""
+        run_id = batch.start_input_message_id or (
+            batch.input_refs[0].message_id if batch.input_refs else None
+        )
+        wf_name = self._driver_workflow_name(batch.descriptor) or str(run_id or batch.target.session_id)
+
+        async def _tx_hook(tx, info):
+            if not run_id:
+                return None
+            from power_loop.workflow import journal
+
+            sid = batch.target.session_id
+            saved = await journal.get(self.runtime.store, tx, sid, journal.run_key(run_id))
+            if not isinstance(saved, dict) or (saved.get("aggregate_delivered") is True and not is_resume):
+                return None
+            eff_status = str(info.get("effective_status") or status)
+            eff_cby = (
+                info.get("effective_cancel_by") or cancel_by
+                if eff_status == "cancelled"
+                else None
+            )
+            agg_final: dict[str, Any] = {
+                "name": wf_name,
+                "status": eff_status,
+                "results": {},
+                "final": None,
+                "usage": {},
+                "errors": [error] if error and eff_status != "completed" else [],
+                "tolerated": [],
+                "cancel_by": eff_cby,
+            }
+            saved.update(
+                status=eff_status,
+                cancel_by=eff_cby,
+                result=agg_final,
+                result_seq=info.get("result_seq"),
+                aggregate_delivered=True,
+                aggregate_delivered_at=info.get("database_now") or now_ms(),
+                continuation={},
+            )
+            await journal.put(self.runtime.store, tx, sid, journal.run_key(run_id), saved)
+            return {"structured_output": agg_final, "result_json": agg_final}
+
+        return _tx_hook
+
+    async def _emit_driver_settled_from_final(
+        self,
+        *,
+        store_id: str,
+        parent_session_id: str | None,
+        driver_session_id: str,
+        start_input_message_id: str | None,
+        descriptor,
+        final_batch,
+        fallback_status: str,
+        fallback_error: str | None,
+        fallback_error_code: str | None,
+        fallback_cancel_by: str | None,
+        send_index: int,
+    ) -> None:
+        """Emit authoritative WorkflowDriverSettledEvent derived from committed final_batch (P0-NEW-1 / P2-2)."""
+        committed = final_batch.results[0] if getattr(final_batch, "results", ()) else None
+        run_id = start_input_message_id or (
+            committed.input_ref.message_id if committed is not None else driver_session_id
+        )
+        eff_status = committed.status if committed is not None else fallback_status
+        eff_error = committed.error if committed is not None else fallback_error
+        eff_error_code = committed.error_code if committed is not None else fallback_error_code
+        eff_cancel_by = (
+            committed.cancel_by
+            if committed is not None
+            else (fallback_cancel_by if eff_status == "cancelled" else None)
+        )
+        eff_send_index = int(
+            committed.send_index
+            if committed is not None and committed.send_index is not None
+            else send_index
+        )
+        if committed is not None and start_input_message_id is not None:
+            settled_mids = {res.input_ref.message_id for res in final_batch.results}
+            is_resume = start_input_message_id not in settled_mids
+        else:
+            is_resume = eff_send_index > 1
+        await self._notify_workflow_driver_settled(
+            WorkflowDriverSettledEvent(
+                store_id=store_id,
+                parent_session_id=parent_session_id,
+                driver_session_id=driver_session_id,
+                run_id=str(run_id),
+                name=self._driver_workflow_name(descriptor),
+                status=str(eff_status),
+                error=eff_error,
+                error_code=eff_error_code,
+                cancel_by=eff_cancel_by,
+                is_resume=is_resume,
+                send_index=eff_send_index,
+                duration_ms=0,
+                descriptor=descriptor,
+            )
+        )
+
+    async def _notify_workflow_driver_settled(self, event: WorkflowDriverSettledEvent) -> None:
+        if not self._workflow_driver_settled_listeners:
+            return
+        for listener in list(self._workflow_driver_settled_listeners):
+            try:
+                res = listener(event)
+                if inspect.isawaitable(res):
+                    await res
+            except Exception:
+                log.warning(
+                    "on_workflow_driver_settled listener failed for driver %s",
+                    event.driver_session_id,
+                    exc_info=True,
+                )
 
     def _clear_build_backoff(self, sid: str) -> None:
         self._build_backoff.pop(sid, None)
@@ -599,12 +821,28 @@ class RuntimeWorker:
             return
         tracked_children: list[str] = []
         registered_handoffs: list[str] = []
+        registered_driver_handoffs: list[str] = []
         parent_task = ctx.task
+        effective_sids: list[str] = []
+        seen_eff: set[str] = set()
         for child_sid in child_sids:
-            if not child_sid:
+            if not child_sid or child_sid in seen_eff:
                 continue
+            seen_eff.add(child_sid)
+            effective_sids.append(child_sid)
+            # Design 299 P1-3: if awaiting a workflow_driver, also promote any currently live leaves.
+            for leaf_sid in list(self._driver_live_leaves.get(child_sid, ())):
+                if leaf_sid and leaf_sid not in seen_eff:
+                    seen_eff.add(leaf_sid)
+                    effective_sids.append(leaf_sid)
+        for child_sid in effective_sids:
             tracked_children.append(child_sid)
             self._awaited_children[child_sid] = self._awaited_children.get(child_sid, 0) + 1
+            # POST-299-P1-10: Keep handoff slot even for an already-active workflow_driver so
+            # leaves spawned later by DurableExecutor inherit parent_task at the 1024-task cap.
+            if parent_task is not None and child_sid not in self._driver_awaited_handoffs:
+                self._driver_awaited_handoffs[child_sid] = parent_task
+                registered_driver_handoffs.append(child_sid)
             if not self._closing and child_sid not in self._active:
                 self._pending.pop(child_sid, None)
                 self._ready_awaited.setdefault(child_sid, now_ms())
@@ -633,6 +871,9 @@ class RuntimeWorker:
             cancelled_out = True
             raise
         finally:
+            for child_sid in registered_driver_handoffs:
+                if self._driver_awaited_handoffs.get(child_sid) is parent_task:
+                    self._driver_awaited_handoffs.pop(child_sid, None)
             for child_sid in registered_handoffs:
                 if self._awaited_handoffs.get(child_sid) is parent_task:
                     self._awaited_handoffs.pop(child_sid, None)
@@ -901,6 +1142,11 @@ class RuntimeWorker:
         if sid in self._ready_awaited:
             self._wake.set()
             return
+        if self._awaited_children.get(sid, 0) > 0:
+            self._pending.pop(sid, None)
+            self._ready_awaited.setdefault(sid, now_ms())
+            self._wake.set()
+            return
         if len(self._pending) >= 1024 and sid not in self._pending:
             self._overflow = True
             return
@@ -1131,6 +1377,25 @@ class RuntimeWorker:
                     continue
                 reclaimed.append(recovered)
                 await self._notify_results(recovered)
+                if recovered.results:
+                    rec_res = recovered.results[0]
+                    if rec_res.status in ("completed", "failed", "cancelled", "interrupted"):
+                        entry = await self.inputs.session_entry(TargetRef(r.store.store_id, sid))
+                        if entry is not None:
+                            rec_desc = RuntimeDescriptor(**json.loads(entry["descriptor_json"]))
+                            await self._emit_driver_settled_from_final(
+                                store_id=r.store.store_id,
+                                parent_session_id=entry["parent_session_id"],
+                                driver_session_id=sid,
+                                start_input_message_id=entry["start_input_message_id"],
+                                descriptor=rec_desc,
+                                final_batch=recovered,
+                                fallback_status=rec_res.status,
+                                fallback_error=rec_res.error,
+                                fallback_error_code=rec_res.error_code,
+                                fallback_cancel_by=rec_res.cancel_by,
+                                send_index=int(entry["send_index"] or 1),
+                            )
                 if recovered.execution_state == "queued":
                     self._activate(sid, is_driver=True)
                 if sid not in self._pending and sid not in self._active:
@@ -2026,6 +2291,22 @@ class RuntimeWorker:
                     if recovered is None:
                         return
                     await self._notify_results(recovered)
+                    if descriptor.kind == "workflow_driver" and recovered.results:
+                        rec_res = recovered.results[0]
+                        if rec_res.status in ("completed", "failed", "cancelled", "interrupted"):
+                            await self._emit_driver_settled_from_final(
+                                store_id=target.store_id,
+                                parent_session_id=entry["parent_session_id"],
+                                driver_session_id=target.session_id,
+                                start_input_message_id=entry["start_input_message_id"],
+                                descriptor=descriptor,
+                                final_batch=recovered,
+                                fallback_status=rec_res.status,
+                                fallback_error=rec_res.error,
+                                fallback_error_code=rec_res.error_code,
+                                fallback_cancel_by=rec_res.cancel_by,
+                                send_index=int(entry["send_index"] or 1),
+                            )
                     if recovered.execution_state != "queued":
                         return
                 elif entry["execution_state"] != "queued":
@@ -2156,18 +2437,45 @@ class RuntimeWorker:
                         )
                         ctx.finalizing = True
                         try:
+                            term_batch, is_resume_term = await self._prepare_driver_terminal_batch(batch)
+                            driver_tx_hook = (
+                                self._make_driver_terminal_tx_hook(
+                                    term_batch,
+                                    status="failed",
+                                    error=msg or code,
+                                    cancel_by=None,
+                                    is_resume=is_resume_term,
+                                )
+                                if descriptor.kind == "workflow_driver"
+                                else None
+                            )
                             final_batch = await self.inputs.final(
-                                batch,
+                                term_batch,
                                 status="failed",
                                 final_text="",
                                 error=msg or code,
                                 error_code=code,
+                                tx_hook=driver_tx_hook,
                                 _on_committed=_mark_finalized,
                             )
                         finally:
                             if not ctx.finalized:
                                 ctx.finalizing = False
                         await self._notify_results(final_batch, messaged_targets=frozenset(ctx.messaged_targets))
+                        if descriptor.kind == "workflow_driver":
+                            await self._emit_driver_settled_from_final(
+                                store_id=batch.target.store_id,
+                                parent_session_id=batch.parent_session_id,
+                                driver_session_id=batch.target.session_id,
+                                start_input_message_id=batch.start_input_message_id,
+                                descriptor=descriptor,
+                                final_batch=final_batch,
+                                fallback_status="failed",
+                                fallback_error=msg or code,
+                                fallback_error_code=code,
+                                fallback_cancel_by=None,
+                                send_index=int(batch.send_index),
+                            )
                         batch = None
                         return
                     ctx.finalizing = True
@@ -2248,6 +2556,7 @@ class RuntimeWorker:
                                         LEAF_AGENT_CTL_DEFINITION, wrapped, overwrite=True,
                                     )
                         tools_filtered = True
+                ctx.tool_registry = env.tool_registry
                 effective_tools = (
                     (frozenset(env.tool_registry.names()) if env.tool_registry is not None else frozenset())
                     if tools_filtered
@@ -2653,6 +2962,22 @@ class RuntimeWorker:
         if recovered is None:
             return False
         await self._notify_results(recovered)
+        if descriptor.kind == "workflow_driver" and recovered.results:
+            rec_res = recovered.results[0]
+            if rec_res.status in ("completed", "failed", "cancelled", "interrupted"):
+                await self._emit_driver_settled_from_final(
+                    store_id=target.store_id,
+                    parent_session_id=entry["parent_session_id"],
+                    driver_session_id=target.session_id,
+                    start_input_message_id=entry["start_input_message_id"],
+                    descriptor=descriptor,
+                    final_batch=recovered,
+                    fallback_status=rec_res.status,
+                    fallback_error=rec_res.error,
+                    fallback_error_code=rec_res.error_code,
+                    fallback_cancel_by=rec_res.cancel_by,
+                    send_index=int(entry["send_index"] or 1),
+                )
         return recovered.execution_state == "queued"
 
     def _can_build(self, descriptor):
@@ -2858,13 +3183,40 @@ class RuntimeWorker:
         if ctx is not None:
             ctx.finalizing = True
         try:
+            term_batch, is_resume_term = await self._prepare_driver_terminal_batch(batch)
+            driver_tx_hook = (
+                self._make_driver_terminal_tx_hook(
+                    term_batch,
+                    status="failed",
+                    error=message,
+                    cancel_by=None,
+                    is_resume=is_resume_term,
+                )
+                if batch.descriptor.kind == "workflow_driver"
+                else None
+            )
             final_batch = await self.inputs.final(
-                batch, status="failed", final_text="", error=message, error_code=code,
+                term_batch, status="failed", final_text="", error=message, error_code=code,
+                tx_hook=driver_tx_hook,
                 _on_committed=_mark,
             )
             if before_notify is not None:
                 await before_notify()
             await self._notify_results(final_batch)
+            if batch.descriptor.kind == "workflow_driver":
+                await self._emit_driver_settled_from_final(
+                    store_id=batch.target.store_id,
+                    parent_session_id=batch.parent_session_id,
+                    driver_session_id=batch.target.session_id,
+                    start_input_message_id=batch.start_input_message_id,
+                    descriptor=batch.descriptor,
+                    final_batch=final_batch,
+                    fallback_status="failed",
+                    fallback_error=message,
+                    fallback_error_code=code,
+                    fallback_cancel_by=None,
+                    send_index=int(batch.send_index),
+                )
         except SessionLeaseLost:
             if ctx is not None:
                 ctx.finalizing = False
@@ -2887,14 +3239,43 @@ class RuntimeWorker:
         if ctx is not None:
             ctx.finalizing = True
         try:
+            cancel_err = (ctx.stop.reason if ctx else None) or "cancelled"
+            cancel_by_eff = (ctx.cancel_by if ctx else None) or batch.cancel_by or "user"
+            term_batch, is_resume_term = await self._prepare_driver_terminal_batch(batch)
+            driver_tx_hook = (
+                self._make_driver_terminal_tx_hook(
+                    term_batch,
+                    status="cancelled",
+                    error=cancel_err,
+                    cancel_by=cancel_by_eff,
+                    is_resume=is_resume_term,
+                )
+                if batch.descriptor.kind == "workflow_driver"
+                else None
+            )
             final_batch = await self.inputs.final(
-                batch, status="cancelled", final_text="",
-                error=(ctx.stop.reason if ctx else None) or "cancelled", error_code="cancelled",
+                term_batch, status="cancelled", final_text="",
+                error=cancel_err, error_code="cancelled",
+                tx_hook=driver_tx_hook,
                 _on_committed=_mark,
             )
             if before_notify is not None:
                 await before_notify()
             await self._notify_results(final_batch)
+            if batch.descriptor.kind == "workflow_driver":
+                await self._emit_driver_settled_from_final(
+                    store_id=batch.target.store_id,
+                    parent_session_id=batch.parent_session_id,
+                    driver_session_id=batch.target.session_id,
+                    start_input_message_id=batch.start_input_message_id,
+                    descriptor=batch.descriptor,
+                    final_batch=final_batch,
+                    fallback_status="cancelled",
+                    fallback_error=cancel_err,
+                    fallback_error_code="cancelled",
+                    fallback_cancel_by=cancel_by_eff,
+                    send_index=int(batch.send_index),
+                )
         except SessionLeaseLost:
             if ctx is not None:
                 ctx.finalizing = False
@@ -2977,6 +3358,7 @@ class RuntimeWorker:
         self._pending.clear()
         self._ready_awaited.clear()
         self._awaited_handoffs.clear()
+        self._driver_awaited_handoffs.clear()
         for claimed_batch in tuple(self._claimed_pending.values()):
             self._schedule_closing_lease_release(claimed_batch)
         self._claimed_pending.clear()

@@ -158,6 +158,13 @@ def role_tools(
             or "subagent_manage" in contract.capabilities
         ) and eff_depth >= eff_max:
             continue
+        if (
+            "workflow_run" in contract.capabilities
+            or "workflow_message" in contract.capabilities
+            or "workflow_manage" in contract.capabilities
+            or "workflow_cli" in contract.capabilities
+        ) and (role == "workflow_node" or eff_depth >= eff_max):
+            continue
         result.append(name)
     return result
 

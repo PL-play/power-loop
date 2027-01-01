@@ -32,16 +32,21 @@ def tokenize_virtual_cli(
     tool_name: str = "agent_ctl",
     max_bytes: int = DEFAULT_MAX_CLI_COMMAND_BYTES,
     max_tokens: int = DEFAULT_MAX_CLI_TOKENS,
+    max_bytes_hint: str | None = None,
 ) -> list[str]:
     """Pure lexical shlex-like tokenizer with strict unquoted shell-operator guard."""
     if not isinstance(command, str):
         raise VirtualCliError("invalid_command", f"{tool_name}: command must be a string")
     byte_len = len(command.encode("utf-8"))
     if byte_len > max_bytes:
+        hint = (
+            max_bytes_hint
+            if max_bytes_hint is not None
+            else "Use the separate 'input' parameter or '--task-file <path>' for long prompts."
+        )
         raise VirtualCliError(
             "command_too_long",
-            f"{tool_name}: command exceeds {max_bytes} bytes (got {byte_len} bytes). "
-            "Use the separate 'input' parameter or '--task-file <path>' for long prompts.",
+            f"{tool_name}: command exceeds {max_bytes} bytes (got {byte_len} bytes). {hint}",
         )
 
     tokens: list[str] = []
@@ -206,6 +211,7 @@ class CliFlagSpec:
     name: str
     type: Literal["boolean", "string", "number"]
     multi: bool = False
+    split_comma: bool = True
     aliases: tuple[str, ...] = ()
     description: str = ""
     value_hint: str = ""
@@ -228,6 +234,7 @@ class CliAppSpec:
     summary: str
     subcommands: tuple[CliSubcommandSpec, ...]
     strip_prefixes: tuple[str, ...] = ()
+    help_name_width: int | None = None
 
 
 @dataclass(frozen=True)
@@ -261,8 +268,11 @@ def parse_subcommand_flags(
     seen_alias_hints: set[str] = set()
     help_requested = False
 
-    def push_multi(canon_name: str, raw_val: str) -> None:
-        parts = [p.strip() for p in raw_val.split(",") if p.strip()]
+    def push_multi(canon_name: str, raw_val: str, *, split_comma: bool = True) -> None:
+        if split_comma:
+            parts = [p.strip() for p in raw_val.split(",") if p.strip()]
+        else:
+            parts = [raw_val] if raw_val != "" else []
         existing = flags.get(canon_name)
         if not isinstance(existing, list):
             existing = []
@@ -358,7 +368,7 @@ def parse_subcommand_flags(
         if spec.type == "number":
             flags[spec.name] = parse_num(spec.name, val)
         elif spec.multi:
-            push_multi(spec.name, val)
+            push_multi(spec.name, val, split_comma=spec.split_comma)
         else:
             flags[spec.name] = val
         i += 1
@@ -405,6 +415,11 @@ def resolve_subcommand(
 
 
 def render_app_help(app: CliAppSpec) -> str:
+    col_width = (
+        app.help_name_width
+        if app.help_name_width is not None
+        else max([8, *(len(s.name) for s in app.subcommands)])
+    )
     lines = [
         f"{app.tool_name} — {app.summary}",
         "",
@@ -412,7 +427,7 @@ def render_app_help(app: CliAppSpec) -> str:
     ]
     for sub in app.subcommands:
         alias_str = f" (aliases: {', '.join(sub.aliases)})" if sub.aliases else ""
-        lines.append(f"  {sub.name:<8} {sub.summary}{alias_str}")
+        lines.append(f"  {sub.name:<{col_width}} {sub.summary}{alias_str}")
     lines.append("")
     lines.append(
         f"Run '<subcommand> --help' for flags and examples (e.g. '{app.subcommands[0].name} --help')."
@@ -435,7 +450,11 @@ def render_subcommand_help(app: CliAppSpec, sub: CliSubcommandSpec) -> str:
         for f in sub.flags:
             alias_str = f", {', '.join(f.aliases)}" if f.aliases else ""
             val_str = f" {f.value_hint}" if f.value_hint else ("" if f.type == "boolean" else " <value>")
-            multi_str = " (repeatable or comma-separated)" if f.multi else ""
+            multi_str = (
+                (" (repeatable or comma-separated)" if f.split_comma else " (repeatable)")
+                if f.multi
+                else ""
+            )
             lines.append(f"  {f.name}{alias_str}{val_str}  {f.description}{multi_str}".rstrip())
     if sub.notes:
         lines.append("")

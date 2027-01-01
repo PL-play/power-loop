@@ -108,7 +108,7 @@ from power_loop.agent.runtime_types import (
 from power_loop.agent.runtime_types import (
     result_message_id as result_message_id,
 )
-from power_loop.agent.runtime_worker import RuntimeWorker
+from power_loop.agent.runtime_worker import RuntimeWorker, WorkflowDriverSettledEvent
 from power_loop.agent.sink import MessageSink, NullSink, SQLiteSink
 from power_loop.agent.stateful_loop import StatefulAgentLoop
 from power_loop.agent.system_prompt import (
@@ -204,6 +204,10 @@ from power_loop.contracts.hook_contexts import (
     ToolErrorCtx,
     ToolsBatchAfterCtx,
     ToolsBatchBeforeCtx,
+    WorkflowBeforeRunCtx,
+    WorkflowSettledCtx,
+    WorkflowSignaledCtx,
+    WorkflowStartedCtx,
 )
 from power_loop.contracts.hooks import HookContext, HookDirective, HookPoint
 from power_loop.contracts.messages import AgentMessage, MessageRole, ToolCall
@@ -414,6 +418,22 @@ from power_loop.tools.spawn_agent import (
     SPAWN_AGENT_DEFINITION,
     register_spawn_agent,
 )
+from power_loop.workflow.workflow_cli import (
+    WORKFLOW_CTL_APP_SPEC,
+    WORKFLOW_CTL_DEFINITION,
+    create_workflow_cli_tool,
+    execute_workflow_cli,
+)
+from power_loop.workflow.workflow_manager import (
+    WORKFLOW_YAML_SYNTAX_CARD,
+    WorkflowCeiling,
+    WorkflowManager,
+    WorkflowTemplateCatalog,
+    WorkflowTemplateSummary,
+    build_workflow_graph_summary,
+    create_workflow_manager,
+)
+from power_loop.workflow.workflow_tools import WorkflowToolset, create_workflow_tools
 
 from .llm_metrics import (
     CostExtractor,
@@ -709,4 +729,16 @@ __all__ += [
 ]
 
 # Session-native public row/enumeration contracts.
+__all__ += [
+    # Design 299 / Spec 09: Unified WorkflowManager & official dual shells
+    "WorkflowDriverSettledEvent",
+    "WorkflowBeforeRunCtx", "WorkflowStartedCtx", "WorkflowSettledCtx", "WorkflowSignaledCtx",
+    "WORKFLOW_YAML_SYNTAX_CARD", "WorkflowCeiling", "WorkflowManager",
+    "WorkflowTemplateCatalog", "WorkflowTemplateSummary",
+    "build_workflow_graph_summary", "create_workflow_manager",
+    "WorkflowToolset", "create_workflow_tools",
+    "WORKFLOW_CTL_APP_SPEC", "WORKFLOW_CTL_DEFINITION",
+    "create_workflow_cli_tool", "execute_workflow_cli",
+]
+
 __all__ = list(dict.fromkeys([*__all__, *STABLE_API]))

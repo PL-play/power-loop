@@ -114,7 +114,8 @@ class Runtime:
                  timer_backend=None, timer_driver=None, timers_enabled=True, required_profiles=(),
                  definition_lookup=None,
                  build_failure_backoff_s=5.0, build_failure_max_backoff_s=300.0,
-                 build_failure_max_attempts=None, event_wake_hook=None):
+                 build_failure_max_attempts=None, event_wake_hook=None,
+                 on_workflow_driver_settled=None):
         from .runtime_worker import RuntimeWorker
         if store.store_id is None:
             raise RuntimeRequestError("invalid_options", "current task store required")
@@ -179,6 +180,8 @@ class Runtime:
         self.process_guard = (ProcessStoreGuard(store, self.coordinator, self.transport)
             if not shared_execution and self.transport.capabilities.scope != "shared" else None)
         self.worker = RuntimeWorker(self)
+        if on_workflow_driver_settled is not None:
+            self.worker.on_workflow_driver_settled(on_workflow_driver_settled)
         self.client._local_worker = self.worker
         self._closed = False
 

@@ -402,3 +402,62 @@ class SubagentSignaledCtx(BaseHookCtx):
     to_session_id: str = ""
     target_name: str | None = None
     mode: str | None = None
+
+
+# ── Workflow lifecycle (Design 299 / Spec 09) ──
+
+
+@dataclass
+class WorkflowBeforeRunCtx(BaseHookCtx):
+    """Context for :pyattr:`HookPoint.WORKFLOW_BEFORE_RUN`."""
+
+    parent_session_id: str = ""
+    name: str = ""
+    source: str = "inline"  # "template" | "file" | "inline" | "resume"
+    is_resume: bool = False
+    mode: str = "sync"  # "sync" | "bg"
+    spec: dict[str, Any] = field(default_factory=dict)
+    resume_meta: dict[str, Any] | None = None
+    reject_reason: str | None = None
+
+
+@dataclass
+class WorkflowStartedCtx(BaseHookCtx):
+    """Context for :pyattr:`HookPoint.WORKFLOW_STARTED` (observation)."""
+
+    parent_session_id: str = ""
+    driver_session_id: str = ""
+    run_id: str = ""
+    name: str = ""
+    mode: str = "sync"
+    node_count: int = 0
+    graph_summary: dict[str, Any] = field(default_factory=dict)
+    newly_created: bool = True
+
+
+@dataclass
+class WorkflowSettledCtx(BaseHookCtx):
+    """Context for :pyattr:`HookPoint.WORKFLOW_SETTLED` (observation)."""
+
+    parent_session_id: str = ""
+    driver_session_id: str = ""
+    run_id: str = ""
+    name: str = ""
+    status: str = ""
+    degraded_to_bg: bool = False
+    duration_ms: int = 0
+    error_count: int = 0
+
+
+@dataclass
+class WorkflowSignaledCtx(BaseHookCtx):
+    """Context for :pyattr:`HookPoint.WORKFLOW_SIGNALED` (observation)."""
+
+    action: str = "send"  # "send" | "steer" | "resume" | "kill"
+    parent_session_id: str = ""
+    driver_session_id: str = ""
+    run_id: str = ""
+    name: str | None = None
+    node: str | None = None
+    target_session_id: str | None = None
+    driver_voided: bool = False

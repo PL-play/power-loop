@@ -113,18 +113,64 @@ class WorkflowAdmission:
 
 
 def _read_workspace(ref):
-    from power_loop.runtime.env import get_runtime_env, safe_path
+    import os
+    from pathlib import Path
+
+    from power_loop.runtime.env import RuntimeEnvError, get_runtime_env
+    from power_loop.runtime.file_backend import (
+        DEFAULT_FILE_BACKEND,
+        is_local_file_backend,
+        lexical_canonicalize_path,
+        lexical_resolve_target,
+    )
 
     if not isinstance(ref, str) or not ref.strip():
         raise WorkflowToolInputError("workflow_file_required")
-    env = get_runtime_env()
-    path = safe_path(ref, "r", env=env)
-    # Workflow includes are workspace files. The general filesystem tool's
-    # extra home/read-only roots do not implicitly grant workflow imports.
-    if not path.is_relative_to(env.require_workspace_dir().resolve()):
+    trimmed = ref.strip()
+    if trimmed.startswith("@") and not trimmed.startswith("@workspace/"):
         raise WorkflowToolInputError("workflow_file_outside_workspace")
-    with path.open("rb") as source:
-        raw = source.read(_MAX_FILE_BYTES + 1)
+    env = get_runtime_env()
+    fb = env.file_backend or DEFAULT_FILE_BACKEND
+    local_fb = is_local_file_backend(fb)
+
+    def _same_workspace_root(root_path: str) -> bool:
+        if env.workspace_dir is None:
+            return True
+        if local_fb:
+            return Path(os.path.realpath(root_path)) == Path(os.path.realpath(env.workspace_dir))
+        return lexical_canonicalize_path(root_path) == lexical_canonicalize_path(env.workspace_dir)
+
+    try:
+        if local_fb:
+            lex = lexical_resolve_target(trimmed, env, "read")
+            if lex.root_kind != "workspace" or not _same_workspace_root(lex.root_path):
+                raise WorkflowToolInputError("workflow_file_outside_workspace")
+            cur = Path(lex.root_path)
+            for seg in [s for s in lex.rel_path.split("/") if s]:
+                cur = cur / seg
+                try:
+                    if os.path.islink(cur):
+                        raise WorkflowToolInputError("workflow_file_outside_workspace")
+                except OSError:
+                    break
+        target = fb.resolve_target(trimmed, env, "read")
+    except WorkflowToolInputError:
+        raise
+    except (ValueError, RuntimeEnvError, OSError) as exc:
+        raise WorkflowToolInputError("workflow_file_outside_workspace") from exc
+    if target.root_kind != "workspace" or not _same_workspace_root(target.root_path):
+        raise WorkflowToolInputError("workflow_file_outside_workspace")
+    if any(seg in ("..", ".git") for seg in target.rel_path.split("/") if seg):
+        raise WorkflowToolInputError("workflow_file_outside_workspace")
+    lst = fb.lstat(target)
+    if lst is None:
+        raise FileNotFoundError(trimmed)
+    if lst.is_symlink:
+        raise WorkflowToolInputError("workflow_file_outside_workspace")
+    st = fb.stat(target)
+    if st is None or not st.is_file:
+        raise WorkflowToolInputError("workflow_file_outside_workspace")
+    raw = fb.read_bytes(target, max_bytes=_MAX_FILE_BYTES + 1)
     if len(raw) > _MAX_FILE_BYTES:
         raise WorkflowToolInputError("workflow_file_too_large")
     return raw.decode("utf-8")

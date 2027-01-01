@@ -1587,6 +1587,7 @@ class RuntimeInputStore:
         self, descriptor: RuntimeDescriptor, *, parent: TargetRef, actor,
         target: TargetRef, start: InputRef, body, result_kind: str,
         cancel_propagation="linked", run_journal=None, owner_epoch: int | None = None,
+        sync_wait: Mapping[str, Any] | None = None,
     ):
         """Atomically align/create a deterministic workflow session and its start."""
         self.check_store(parent)
@@ -1600,6 +1601,16 @@ class RuntimeInputStore:
             parent, {"target": parent, "input_ref": start, "result_kind": result_kind},
             target.session_id,
         )
+        if sync_wait is not None:
+            raw_sw = (
+                {"message_id": start.message_id, **sync_wait}
+                if "message_id" not in sync_wait
+                else sync_wait
+            )
+            parsed_sw = _parse_sync_wait_route(raw_sw)
+            if parsed_sw is None:
+                raise RuntimeRequestError("invalid_options", "invalid sync_wait payload")
+            route = {**route, "sync_wait": parsed_sw}
         identity = sha256_canonical([
             "workflow_session", parent.store_id, parent.session_id,
             target.session_id, descriptor, start,
@@ -1624,8 +1635,15 @@ class RuntimeInputStore:
                     if is_driver_launch:
                         if not can_launch_driver:
                             raise RuntimeRequestError("forbidden", "execution_role_forbids_workflow")
+                        if int(parent_session["depth"]) + 2 > self.store.max_spawn_depth:
+                            raise RuntimeRequestError(
+                                "forbidden",
+                                f"max spawn depth exceeded (workflow leaves require parent.depth + 2 <= {self.store.max_spawn_depth})",
+                            )
                         await self._mark_session_has_async_waits_tx(
-                            tx, parent_session, mark_children=True,
+                            tx, parent_session,
+                            mark_async_waits=(sync_wait is None),
+                            mark_children=True,
                         )
                     elif parent_session["session_kind"] != "workflow_driver" and not can_launch_driver:
                         raise RuntimeRequestError("forbidden", "execution_role_forbids_workflow")
@@ -1925,20 +1943,82 @@ class RuntimeInputStore:
 
         cur_sw = _parse_sync_wait_route(route.get("sync_wait"))
         if cur_sw is not None and cur_sw["message_id"] != parsed_sw["message_id"]:
-            q_row = await tx.fetchone(
-                f"SELECT status, wake, terminal_status, delivered_send_index FROM {self.q} "
-                "WHERE session_id=? AND item_id=?",
-                (session_id, cur_sw["message_id"]),
-            )
-            if _is_qrow_active(q_row, exec_state=exec_state, send_index=send_index):
-                raise RuntimeRequestError(
-                    "request_conflict",
-                    f"session {session_id} already has an active synchronous waiter "
-                    f"(message_id={cur_sw['message_id']}); wait for it to finish or send with background=True",
+            # POST-299-P1-11: Crash recovery turns `start_id` into `waiting_continuation` and inserts
+            # `wfc_...` (`continuation_of = start_id`). If the new `message_id` is on the same
+            # continuation chain as `cur_sw["message_id"]`, treat it as a valid refresh of the same
+            # logical execution rather than a conflicting concurrent waiter.
+            same_chain = False
+            walk_id: str | None = parsed_sw["message_id"]
+            seen_walk: set[str] = set()
+            while walk_id is not None and walk_id not in seen_walk and len(seen_walk) < 64:
+                seen_walk.add(walk_id)
+                c_row = await tx.fetchone(
+                    f"SELECT continuation_of FROM {self.q} WHERE session_id=? AND item_id=?",
+                    (session_id, walk_id),
                 )
+                if c_row is None:
+                    break
+                parent_item_id = c_row["continuation_of"]
+                if parent_item_id == cur_sw["message_id"]:
+                    same_chain = True
+                    break
+                walk_id = str(parent_item_id) if parent_item_id is not None else None
+            if not same_chain:
+                q_row = await tx.fetchone(
+                    f"SELECT status, wake, terminal_status, delivered_send_index FROM {self.q} "
+                    "WHERE session_id=? AND item_id=?",
+                    (session_id, cur_sw["message_id"]),
+                )
+                if _is_qrow_active(q_row, exec_state=exec_state, send_index=send_index):
+                    raise RuntimeRequestError(
+                        "request_conflict",
+                        f"session {session_id} already has an active synchronous waiter "
+                        f"(message_id={cur_sw['message_id']}); wait for it to finish or send with background=True",
+                    )
 
         route["sync_wait"] = parsed_sw
         return route, canonical(route)
+
+    async def _resolve_cancel_sync_wait_tx(
+        self,
+        tx,
+        *,
+        route: dict[str, Any] | None,
+        settled_ids: set[str],
+        deliver_parent_sid: str | None,
+        deliver_res_kind: str | None,
+        database_now: int,
+    ) -> tuple[bool, bool]:
+        """Apply six-part parent liveness guard & clear matching sync_wait on cancel/recovery (POST-299-P1-9).
+
+        Returns ``(suppress_parent_delivery, route_dirty)``. Zero extra SQL when ``sync_wait`` is absent.
+        """
+        if not isinstance(route, dict) or route.get("sync_wait") is None:
+            return False, False
+        sw = _parse_sync_wait_route(route.get("sync_wait"))
+        if sw is None:
+            route.pop("sync_wait", None)
+            return False, True
+        if sw["message_id"] not in settled_ids:
+            return False, False
+        route.pop("sync_wait", None)
+        if deliver_parent_sid is None or deliver_res_kind not in {"agent_result", "workflow_result"}:
+            return False, True
+        # Deep-first lock order: child row is already held; lock shallower parent row second.
+        try:
+            parent_locked = await self.db.dialect.lock_state(tx, self.s, deliver_parent_sid)
+        except ValueError:
+            parent_locked = None
+        parent_alive = (
+            parent_locked is not None
+            and parent_locked["lifecycle"] == "open"
+            and parent_locked["execution_state"] == "running"
+            and int(parent_locked["owner_epoch"]) == sw["parent_owner_epoch"]
+            and parent_locked["owner_lease_until_ms"] is not None
+            and int(parent_locked["owner_lease_until_ms"]) > database_now
+            and int(parent_locked["cancel_seq"]) == sw["parent_cancel_seq"]
+        )
+        return parent_alive, True
 
     @overload
     async def accept(
@@ -3663,6 +3743,7 @@ class RuntimeInputStore:
         self.check_store(target)
         return await self.db.fetchone(
             "SELECT lifecycle,descriptor_json,tenant_id,principal_id,parent_session_id,"
+            "start_input_message_id,send_index,"
             f"execution_state,owner_lease_until_ms,owner_epoch,{self._now_sql()} AS db_now "
             f"FROM {self.s} WHERE session_id=?",
             (target.session_id,),
@@ -4671,6 +4752,7 @@ class RuntimeInputStore:
         result_ref, delivery_error = None, None
         activations: list[TargetRef] = []
         route = dict(batch.result_route) if batch.result_route is not None else None
+        transient_deliver_input_ref: dict[str, Any] | None = None
         if route is not None and live_route_json:
             parsed_live = json.loads(live_route_json)
             if isinstance(parsed_live, dict) and isinstance(parsed_live.get("target"), dict):
@@ -4679,9 +4761,10 @@ class RuntimeInputStore:
                     and route.get("input_ref") is not None
                     and route.get("input_ref") != parsed_live.get("input_ref")
                 ):
-                    route = {**parsed_live, "input_ref": route["input_ref"]}
-                else:
-                    route = parsed_live
+                    # Keep persisted route["input_ref"] immutable (Design 299 P0-3 / Spec 09 §2.1);
+                    # deliver_start_ref uses transient_deliver_input_ref for this resume delivery only.
+                    transient_deliver_input_ref = route["input_ref"]
+                route = parsed_live
         # Design 217 §5.3: human direct chat with a finished workflow leaf (reply_to_session_id IS NULL)
         # replies ONLY to human + delivers system_notice(wake=0) to root_session_id (NEVER wakes Driver!).
         # Judge against the actually-consumed input subset so partial consume of only a human-chat
@@ -4777,7 +4860,7 @@ class RuntimeInputStore:
             if route is not None:
                 deliver_parent_sid = route["target"]["session_id"]
                 deliver_res_kind = route["result_kind"]
-                deliver_start_ref = InputRef(**route["input_ref"])
+                deliver_start_ref = InputRef(**(transient_deliver_input_ref or route["input_ref"]))
                 if is_driver:
                     deliver_source_ref = deliver_start_ref
                 elif wf_source_item_id is not None:
@@ -5004,13 +5087,12 @@ class RuntimeInputStore:
                 tx, (sid,), keep_after_delivery=keep_after_delivery,
             )
 
-        # Design 297 / Spec 08: Zero-DDL sync_wait suppression & six-part parent liveness guard.
+        # Design 297 / 299 / Spec 08 & 09: Zero-DDL sync_wait suppression & six-part parent liveness guard.
         # Guard 1: awaiting_continuation == True -> settled_ids = ∅ -> preserve route["sync_wait"].
-        # Guard 2: Normal async children lack route["sync_wait"] -> 0 extra SQL.
+        # Guard 2: Normal async children / workflow drivers lack route["sync_wait"] -> 0 extra SQL.
         suppress_parent_delivery = False
         if (
             not awaiting_continuation
-            and not is_driver
             and isinstance(route, dict)
             and route.get("sync_wait") is not None
         ):
@@ -5030,7 +5112,7 @@ class RuntimeInputStore:
                     route_dirty = True
                     if (
                         deliver_parent_sid is not None
-                        and deliver_res_kind == "agent_result"
+                        and deliver_res_kind in {"agent_result", "workflow_result"}
                         and not closed_raced
                     ):
                         # Deep-first lock order: child row is already held; lock parent row second.
@@ -6846,6 +6928,7 @@ class RuntimeInputStore:
                 ordered_origins = [
                     primary, *(o for o in origins if o.ref.message_id != primary.ref.message_id),
                 ]
+                recover_route_dirty = False
                 for orig in ordered_origins:
                     is_primary = orig.ref.message_id == primary.ref.message_id
                     orig_root = await self._continuation_root(tx, orig)
@@ -6859,33 +6942,62 @@ class RuntimeInputStore:
                     orig_res_json = canonical(orig_agg) if orig_agg is not None else None
                     orig_ref, orig_deliv_err = None, None
                     orig_send_idx = active if is_primary else None
+                    # Walk ancestors up front so six-part sync_wait matching sees the full continuation chain.
+                    orig_refs: list[InputRef] = [orig.ref]
+                    ancestors: list[str] = []
+                    seen_anc: set[str] = {orig.ref.message_id}
+                    current = orig
+                    while current.row["continuation_of"] is not None:
+                        anc_id = current.row["continuation_of"]
+                        if anc_id in seen_anc:
+                            break
+                        current = await self.input(
+                            tx, InputRef(current.ref.store_id, sid, anc_id),
+                        )
+                        if current is None:
+                            break
+                        seen_anc.add(anc_id)
+                        ancestors.append(anc_id)
+                        orig_refs.append(current.ref)
                     if orig_is_run and route is not None:
-                        cancelled_res = Result(
-                            orig_root.ref, target, "cancelled", orig_send_idx, None,
-                            structured_output=orig_agg,
-                            error=reason, error_code="cancelled", cancel_by=cby,
-                        )
-                        orig_ref, orig_deliv_err = await self._river_deliver_tx(
+                        orig_settled_ids = {r.message_id for r in orig_refs} | {orig_root.ref.message_id}
+                        suppress_recover_delivery, sw_dirty = await self._resolve_cancel_sync_wait_tx(
                             tx,
-                            child_target=target,
-                            child_tenant_id=own_state["tenant_id"],
-                            child_principal_id=own_state["principal_id"],
-                            parent_session_id=route["target"]["session_id"],
-                            start_ref=orig_root.ref,
-                            result=cancelled_res,
-                            result_kind=route["result_kind"],
-                            child_wake=0 if cby == "subtree" else 1,
-                            activations=activations,
-                            _driver_events_out=driver_events_out,
+                            route=route,
+                            settled_ids=orig_settled_ids,
+                            deliver_parent_sid=route["target"]["session_id"],
+                            deliver_res_kind=route["result_kind"],
+                            database_now=database_now,
                         )
-                        if orig_deliv_err is not None:
-                            undeliverable_out.append((
-                                target,
-                                route["target"]["session_id"],
-                                replace(cancelled_res, result_delivery_error=orig_deliv_err),
-                                route["result_kind"],
-                                orig_deliv_err,
-                            ))
+                        if sw_dirty:
+                            recover_route_dirty = True
+                        if not suppress_recover_delivery:
+                            cancelled_res = Result(
+                                orig_root.ref, target, "cancelled", orig_send_idx, None,
+                                structured_output=orig_agg,
+                                error=reason, error_code="cancelled", cancel_by=cby,
+                            )
+                            orig_ref, orig_deliv_err = await self._river_deliver_tx(
+                                tx,
+                                child_target=target,
+                                child_tenant_id=own_state["tenant_id"],
+                                child_principal_id=own_state["principal_id"],
+                                parent_session_id=route["target"]["session_id"],
+                                start_ref=orig_root.ref,
+                                result=cancelled_res,
+                                result_kind=route["result_kind"],
+                                child_wake=0 if cby == "subtree" else 1,
+                                activations=activations,
+                                _driver_events_out=driver_events_out,
+                            )
+                            if orig_deliv_err is not None:
+                                undeliverable_out.append((
+                                    target,
+                                    route["target"]["session_id"],
+                                    replace(cancelled_res, result_delivery_error=orig_deliv_err),
+                                    route["result_kind"],
+                                    orig_deliv_err,
+                                ))
                     if is_primary:
                         result_ref = orig_ref
                         delivery_error = orig_deliv_err
@@ -6914,22 +7026,6 @@ class RuntimeInputStore:
                                 database_now, sid, orig.ref.message_id, active,
                             ),
                         )
-                    orig_refs: list[InputRef] = [orig.ref]
-                    ancestors: list[str] = []
-                    seen_anc: set[str] = {orig.ref.message_id}
-                    current = orig
-                    while current.row["continuation_of"] is not None:
-                        anc_id = current.row["continuation_of"]
-                        if anc_id in seen_anc:
-                            break
-                        current = await self.input(
-                            tx, InputRef(current.ref.store_id, sid, anc_id),
-                        )
-                        if current is None:
-                            break
-                        seen_anc.add(anc_id)
-                        ancestors.append(anc_id)
-                        orig_refs.append(current.ref)
                     if ancestors:
                         aph = ",".join("?" for _ in ancestors)
                         await tx.execute(
@@ -6961,6 +7057,8 @@ class RuntimeInputStore:
                         "AND delivered_send_index=? AND terminal_status IS NULL",
                         (cby, active, reason, database_now, sid, active),
                     )
+            else:
+                recover_route_dirty = False
             w_drain, p_drain, b_drain = await self._drain_pending_driver_node_results_tx(
                 tx, sid, active,
             )
@@ -6970,21 +7068,39 @@ class RuntimeInputStore:
                 if own_state["lifecycle"] == "open" and rem_wake > 0
                 else "idle"
             )
-            changed = await tx.execute(
-                f"UPDATE {self.s} SET execution_state=?,"
-                "wake_pending_count=CASE WHEN wake_pending_count>=? THEN wake_pending_count-? ELSE 0 END,"
-                "pending_count=CASE WHEN pending_count>=? THEN pending_count-? ELSE 0 END,"
-                "pending_bytes=CASE WHEN pending_bytes>=? THEN pending_bytes-? ELSE 0 END,"
-                "owner_node_id=NULL,owner_boot_id=NULL,"
-                "owner_lease_until_ms=NULL,pending_tool_seq=NULL,ready_item_json=NULL,"
-                f"cancel_by=NULL,cancel_reason=NULL,updated_at={now_sql} "
-                "WHERE session_id=? AND execution_state='running' AND owner_epoch=?",
-                (
-                    next_state,
-                    w_drain, w_drain, p_drain, p_drain, b_drain, b_drain,
-                    sid, epoch,
-                ),
-            )
+            if recover_route_dirty and isinstance(route, dict):
+                changed = await tx.execute(
+                    f"UPDATE {self.s} SET execution_state=?,"
+                    "wake_pending_count=CASE WHEN wake_pending_count>=? THEN wake_pending_count-? ELSE 0 END,"
+                    "pending_count=CASE WHEN pending_count>=? THEN pending_count-? ELSE 0 END,"
+                    "pending_bytes=CASE WHEN pending_bytes>=? THEN pending_bytes-? ELSE 0 END,"
+                    "owner_node_id=NULL,owner_boot_id=NULL,"
+                    "owner_lease_until_ms=NULL,pending_tool_seq=NULL,ready_item_json=NULL,"
+                    f"cancel_by=NULL,cancel_reason=NULL,result_route_json=?,updated_at={now_sql} "
+                    "WHERE session_id=? AND execution_state='running' AND owner_epoch=?",
+                    (
+                        next_state,
+                        w_drain, w_drain, p_drain, p_drain, b_drain, b_drain,
+                        canonical(route),
+                        sid, epoch,
+                    ),
+                )
+            else:
+                changed = await tx.execute(
+                    f"UPDATE {self.s} SET execution_state=?,"
+                    "wake_pending_count=CASE WHEN wake_pending_count>=? THEN wake_pending_count-? ELSE 0 END,"
+                    "pending_count=CASE WHEN pending_count>=? THEN pending_count-? ELSE 0 END,"
+                    "pending_bytes=CASE WHEN pending_bytes>=? THEN pending_bytes-? ELSE 0 END,"
+                    "owner_node_id=NULL,owner_boot_id=NULL,"
+                    "owner_lease_until_ms=NULL,pending_tool_seq=NULL,ready_item_json=NULL,"
+                    f"cancel_by=NULL,cancel_reason=NULL,updated_at={now_sql} "
+                    "WHERE session_id=? AND execution_state='running' AND owner_epoch=?",
+                    (
+                        next_state,
+                        w_drain, w_drain, p_drain, p_drain, b_drain, b_drain,
+                        sid, epoch,
+                    ),
+                )
             if changed != 1:
                 raise SessionLeaseLost(sid)
             return FinalBatch(
@@ -7699,6 +7815,7 @@ class RuntimeInputStore:
                                 cascaded_delivered=cascaded_delivered,
                                 undeliverables=undeliverables,
                                 _driver_events_out=driver_events_out,
+                                actor_session_id=actor.session_id,
                             )
                             if d_rcpt.state == "cancel_requested":
                                 stopped_descendants.append(d_sid)
@@ -7732,6 +7849,7 @@ class RuntimeInputStore:
                             skip_item_ids=cascaded_delivered.get(target.session_id),
                             undeliverables=undeliverables,
                             _driver_events_out=driver_events_out,
+                            actor_session_id=actor.session_id,
                         )
 
                     if prestaged_desc:
@@ -7895,12 +8013,21 @@ class RuntimeInputStore:
         cascaded_delivered: dict[str, set[str]] | None = None,
         undeliverables: list[tuple[TargetRef, str, Result, str, str]] | None = None,
         _driver_events_out: list[tuple[str, str, dict[str, Any]]] | None = None,
+        actor_session_id: str | None = None,
     ) -> Receipt:
         sid = state["session_id"]
         target = TargetRef(self.store.store_id, sid)
         now_sql = self._now_sql()
         route = json.loads(state["result_route_json"]) if state["result_route_json"] else None
         child_wake = 0 if (is_subtree_cascade or cancel_by == "subtree") else 1
+        sw_route_dirty = False
+        db_now_cache: int | None = None
+
+        async def _get_db_now() -> int:
+            nonlocal db_now_cache
+            if db_now_cache is None:
+                db_now_cache = await self._db_now(tx)
+            return db_now_cache
 
         if state["execution_state"] == "running":
             await tx.execute(
@@ -7952,34 +8079,62 @@ class RuntimeInputStore:
                 and is_driver_run
                 and row["kind"] in ("user", "workflow_continue")
             ):
-                cancelled_res = Result(
-                    root_rec.ref, target, "cancelled", None, None,
-                    structured_output=agg_void,
-                    error=reason, error_code="cancelled", cancel_by=cancel_by,
+                row_settled_ids = {rec.ref.message_id, root_rec.ref.message_id}
+                walk_pid = row["continuation_of"]
+                while walk_pid in waiting_by_item and walk_pid not in row_settled_ids:
+                    row_settled_ids.add(walk_pid)
+                    walk_pid = waiting_by_item[walk_pid]["continuation_of"]
+                suppress_void_delivery = False
+                if isinstance(route, dict) and route.get("sync_wait") is not None:
+                    suppress_void_delivery, sw_dirty = await self._resolve_cancel_sync_wait_tx(
+                        tx,
+                        route=route,
+                        settled_ids=row_settled_ids,
+                        deliver_parent_sid=eff_parent_sid,
+                        deliver_res_kind=eff_rk,
+                        database_now=await _get_db_now(),
+                    )
+                    if sw_dirty:
+                        sw_route_dirty = True
+                # POST-299-P1-9: Parent self-kill on a queued driver never queues a redundant wake=1
+                # wakeup back into itself (suppresses delivery if sync_wait alive; wake=0 if async).
+                eff_child_wake = (
+                    0
+                    if (
+                        child_wake == 0
+                        or (actor_session_id is not None and actor_session_id == eff_parent_sid)
+                    )
+                    else 1
                 )
-                parent_ref, delivery_error = await self._river_deliver_tx(
-                    tx,
-                    child_target=target,
-                    child_tenant_id=state["tenant_id"],
-                    child_principal_id=state["principal_id"],
-                    parent_session_id=eff_parent_sid,
-                    start_ref=eff_start,
-                    result=cancelled_res,
-                    result_kind=eff_rk,
-                    child_wake=child_wake,
-                    activations=activations,
-                    _driver_events_out=_driver_events_out,
-                )
-                if delivery_error is None and parent_ref is not None and cascaded_delivered is not None:
-                    cascaded_delivered.setdefault(parent_ref.session_id, set()).add(parent_ref.message_id)
-                elif delivery_error is not None and undeliverables is not None:
-                    undeliverables.append((
-                        target,
-                        eff_parent_sid,
-                        replace(cancelled_res, result_delivery_error=delivery_error),
-                        eff_rk,
-                        delivery_error,
-                    ))
+                if not suppress_void_delivery:
+                    cancelled_res = Result(
+                        root_rec.ref, target, "cancelled", None, None,
+                        structured_output=agg_void,
+                        error=reason, error_code="cancelled", cancel_by=cancel_by,
+                    )
+                    parent_ref, delivery_error = await self._river_deliver_tx(
+                        tx,
+                        child_target=target,
+                        child_tenant_id=state["tenant_id"],
+                        child_principal_id=state["principal_id"],
+                        parent_session_id=eff_parent_sid,
+                        start_ref=eff_start,
+                        result=cancelled_res,
+                        result_kind=eff_rk,
+                        child_wake=eff_child_wake,
+                        activations=activations,
+                        _driver_events_out=_driver_events_out,
+                    )
+                    if delivery_error is None and parent_ref is not None and cascaded_delivered is not None:
+                        cascaded_delivered.setdefault(parent_ref.session_id, set()).add(parent_ref.message_id)
+                    elif delivery_error is not None and undeliverables is not None:
+                        undeliverables.append((
+                            target,
+                            eff_parent_sid,
+                            replace(cancelled_res, result_delivery_error=delivery_error),
+                            eff_rk,
+                            delivery_error,
+                        ))
             affected = await tx.execute(
                 f"UPDATE {self.q} SET status='void',terminal_status='cancelled',cancel_by=?,"
                 "result_json=COALESCE(result_json,?),error_code='cancelled',error_detail=?,"
@@ -8128,9 +8283,21 @@ class RuntimeInputStore:
                     _driver_events_out=_driver_events_out,
                 )
 
-        cancel_route_json, cancel_route_changed = _strip_rewake_route_json(
-            state.get("result_route_json"), include_quota=True,
+        # Also clear any stale sync_wait whose item was just voided/cancelled on a non-running session
+        if isinstance(route, dict) and route.get("sync_wait") is not None and changed > 0:
+            sw_rem = _parse_sync_wait_route(route.get("sync_wait"))
+            voided_ids = {r.message_id for r in completed_refs}
+            if sw_rem is None or sw_rem["message_id"] in voided_ids:
+                route.pop("sync_wait", None)
+                sw_route_dirty = True
+
+        base_route_raw = canonical(route) if (sw_route_dirty and isinstance(route, dict)) else state.get("result_route_json")
+        cancel_route_json, stripped_changed = _strip_rewake_route_json(
+            base_route_raw, include_quota=True,
         )
+        cancel_route_changed = sw_route_dirty or stripped_changed
+        if sw_route_dirty and not stripped_changed:
+            cancel_route_json = base_route_raw
         if state["execution_state"] == "queued" or changed > 0:
             # Deduct ONLY the pending rows actually voided in this step relative to the live locked
             # sessions row (never subtracting waiting_continuation or prestaged rows from pending_count),
@@ -11202,10 +11369,14 @@ class RuntimeInputStore:
 
                     exec_state = str(child_row["execution_state"])
                     cur_si = int(child_row["send_index"])
+                    is_driver = str(child_row["session_kind"]) == "workflow_driver"
+                    kind_filter = " AND kind IN ('user','workflow_continue') " if is_driver else ""
+                    fallback_result_kind = "workflow_result" if is_driver else "agent_result"
                     # Exclude passive wake=0 pending rows AND already-completed delivered rows (Python 0-UPDATE fast path).
+                    # For workflow_driver, exclude workflow_node_result rows so we only attach to user / workflow_continue inputs.
                     active_row = await tx.fetchone(
                         f"SELECT item_id FROM {self.q} "
-                        "WHERE session_id=? AND terminal_status IS NULL AND ("
+                        f"WHERE session_id=? AND terminal_status IS NULL{kind_filter} AND ("
                         "status='waiting_continuation' "
                         "OR (status='pending' AND wake=1) "
                         "OR (status='delivered' AND ?='running' AND delivered_send_index=?)"
@@ -11224,7 +11395,7 @@ class RuntimeInputStore:
                                 "parent_owner_epoch": int(parent_owner_epoch),
                                 "parent_cancel_seq": int(parent_cancel_seq),
                             },
-                            {"target": parent_target, "result_kind": "agent_result"},
+                            {"target": parent_target, "result_kind": fallback_result_kind},
                             input_ref,
                             exec_state=exec_state,
                             send_index=cur_si,
@@ -11243,17 +11414,30 @@ class RuntimeInputStore:
                             send_index=cur_si,
                         )
 
-                    # Already settled: query latest delivered/terminal round (exclude pending/void,
-                    # include both terminal_status IS NOT NULL and Python's 0-UPDATE completed delivered rows).
-                    last_row = await tx.fetchone(
-                        f"SELECT item_id, result_send_index, delivered_send_index FROM {self.q} "
-                        "WHERE session_id=? AND status='delivered' AND ("
-                        "terminal_status IS NOT NULL "
-                        "OR (delivered_send_index IS NOT NULL AND delivered_send_index<=? "
-                        "AND NOT (?='running' AND delivered_send_index=?))"
-                        ") ORDER BY id DESC LIMIT 1",
-                        (child_target.session_id, cur_si, exec_state, cur_si),
-                    )
+                    # Already settled: query latest delivered/terminal round.
+                    # Probe 1 (Design 299 P1-2): for workflow_driver, user/workflow_continue inputs
+                    # ALWAYS carry explicit terminal_status IS NOT NULL when settled (never derive
+                    # completion from delivered_send_index <= send_index across crash recovery!).
+                    if is_driver:
+                        last_row = await tx.fetchone(
+                            f"SELECT item_id, continuation_of, result_send_index, delivered_send_index "
+                            f"FROM {self.q} "
+                            "WHERE session_id=? AND kind IN ('user','workflow_continue') "
+                            "AND status IN ('delivered','void') AND terminal_status IS NOT NULL "
+                            "ORDER BY id DESC LIMIT 1",
+                            (child_target.session_id,),
+                        )
+                    else:
+                        last_row = await tx.fetchone(
+                            f"SELECT item_id, continuation_of, result_send_index, delivered_send_index "
+                            f"FROM {self.q} "
+                            "WHERE session_id=? AND status='delivered' AND ("
+                            "terminal_status IS NOT NULL "
+                            "OR (delivered_send_index IS NOT NULL AND delivered_send_index<=? "
+                            "AND NOT (?='running' AND delivered_send_index=?))"
+                            ") ORDER BY id DESC LIMIT 1",
+                            (child_target.session_id, cur_si, exec_state, cur_si),
+                        )
                     latest_result: Result | None = None
                     parent_has_unconsumed = False
                     if last_row is not None:
@@ -11266,6 +11450,11 @@ class RuntimeInputStore:
                         latest_result = rstate.result
                         route = _parse_route_dict(child_row["result_route_json"])
                         raw_ir = route.get("input_ref") if route else None
+                        route_rk = (
+                            str(route.get("result_kind") or fallback_result_kind)
+                            if route
+                            else fallback_result_kind
+                        )
                         res_si = (
                             latest_result.send_index
                             if latest_result is not None and latest_result.send_index is not None
@@ -11279,13 +11468,37 @@ class RuntimeInputStore:
                                 )
                             )
                         )
-                        if isinstance(raw_ir, Mapping) and res_si is not None:
-                            route_ir = InputRef(
-                                str(raw_ir["store_id"]),
-                                str(raw_ir["session_id"]),
-                                str(raw_ir["message_id"]),
+                        if is_driver:
+                            # Walk continuation_of back to business root (P2-5: crash-recovered workflow_continue)
+                            root_item_id = str(last_row["item_id"])
+                            parent_cont_id = last_row["continuation_of"]
+                            visited_cont: set[str] = {root_item_id}
+                            while parent_cont_id is not None and str(parent_cont_id) not in visited_cont:
+                                visited_cont.add(str(parent_cont_id))
+                                crow = await tx.fetchone(
+                                    f"SELECT item_id, continuation_of FROM {self.q} "
+                                    "WHERE session_id=? AND item_id=?",
+                                    (child_target.session_id, str(parent_cont_id)),
+                                )
+                                if crow is None:
+                                    break
+                                root_item_id = str(crow["item_id"])
+                                parent_cont_id = crow["continuation_of"]
+                            eff_deliver_ref: InputRef | None = InputRef(
+                                child_target.store_id, child_target.session_id, root_item_id,
                             )
-                            res_mid = result_message_id(child_target, route_ir, res_si, "agent_result")
+                        else:
+                            eff_deliver_ref = (
+                                InputRef(
+                                    str(raw_ir["store_id"]),
+                                    str(raw_ir["session_id"]),
+                                    str(raw_ir["message_id"]),
+                                )
+                                if isinstance(raw_ir, Mapping)
+                                else None
+                            )
+                        if eff_deliver_ref is not None and res_si is not None:
+                            res_mid = result_message_id(child_target, eff_deliver_ref, res_si, route_rk)
                             p_res = await tx.fetchone(
                                 f"SELECT 1 AS present FROM {self.q} "
                                 "WHERE session_id=? AND item_id=? AND status='pending' LIMIT 1",
@@ -11345,11 +11558,23 @@ class RuntimeInputStore:
                     exec_state = str(child_row["execution_state"])
                     cur_si = int(child_row["send_index"])
                     q_row = await tx.fetchone(
-                        f"SELECT status, terminal_status, delivered_send_index FROM {self.q} "
+                        f"SELECT kind, status, terminal_status, delivered_send_index FROM {self.q} "
                         "WHERE session_id=? AND item_id=?",
                         (child_target.session_id, expected_message_id),
                     )
-                    if _is_qrow_terminal(q_row, exec_state=exec_state, send_index=cur_si):
+                    # Probe 1 (Design 299 P1-2): workflow_driver user/workflow_continue rows NEVER
+                    # derive completion from delivered_send_index <= send_index across crash recovery.
+                    is_driver_run_q = (
+                        str(child_row["session_kind"]) == "workflow_driver"
+                        and q_row is not None
+                        and str(q_row["kind"] or "") in ("user", "workflow_continue")
+                    )
+                    is_q_terminal = (
+                        (q_row is not None and q_row["terminal_status"] is not None)
+                        if is_driver_run_q
+                        else _is_qrow_terminal(q_row, exec_state=exec_state, send_index=cur_si)
+                    )
+                    if is_q_terminal:
                         # Branch A: already settled in microsecond race window (all 4 terminal states + completed fast path).
                         # Clean any lingering matching sync_wait (e.g. reclaimed 'interrupted' or cancelled 'void' input)
                         # so a subsequent async send in the same parent turn is never blocked by stale sync_wait (P1-1).

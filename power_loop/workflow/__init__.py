@@ -48,6 +48,30 @@ __all__ = [
 ]
 
 from .facade import WorkflowAdmission, WorkflowToolPorts, register_workflow_tool, submit_workflow, workflow_runtime_tool
+from .workflow_cli import (
+    WORKFLOW_CTL_APP_SPEC,
+    WORKFLOW_CTL_DEFINITION,
+    create_workflow_cli_tool,
+    execute_workflow_cli,
+)
+from .workflow_manager import (
+    DEFAULT_MAX_ACTIVE_WORKFLOWS,
+    DEFAULT_MAX_YAML_BYTES,
+    DEFAULT_WORKFLOW_LOGS_TAIL,
+    DEFAULT_WORKFLOW_PS_LIMIT,
+    DEFAULT_WORKFLOW_SYNC_TIMEOUT_S,
+    MAX_WORKFLOW_LOGS_TAIL,
+    MAX_WORKFLOW_SYNC_TIMEOUT_S,
+    MIN_WORKFLOW_SYNC_TIMEOUT_S,
+    WORKFLOW_YAML_SYNTAX_CARD,
+    WorkflowCeiling,
+    WorkflowManager,
+    WorkflowTemplateCatalog,
+    WorkflowTemplateSummary,
+    build_workflow_graph_summary,
+    create_workflow_manager,
+)
+from .workflow_tools import WorkflowToolset, create_workflow_tools
 
 __all__ += [
     "WorkflowAdmission",
@@ -59,6 +83,28 @@ __all__ += [
     "inspect_workflow_yaml",
     "prune_workflow_data",
     "resolve_workflow_path",
+    # Design 299 / Spec 09: Unified WorkflowManager & official dual shells
+    "DEFAULT_MAX_ACTIVE_WORKFLOWS",
+    "DEFAULT_MAX_YAML_BYTES",
+    "DEFAULT_WORKFLOW_LOGS_TAIL",
+    "DEFAULT_WORKFLOW_PS_LIMIT",
+    "DEFAULT_WORKFLOW_SYNC_TIMEOUT_S",
+    "MAX_WORKFLOW_LOGS_TAIL",
+    "MAX_WORKFLOW_SYNC_TIMEOUT_S",
+    "MIN_WORKFLOW_SYNC_TIMEOUT_S",
+    "WORKFLOW_YAML_SYNTAX_CARD",
+    "WorkflowCeiling",
+    "WorkflowManager",
+    "WorkflowTemplateCatalog",
+    "WorkflowTemplateSummary",
+    "build_workflow_graph_summary",
+    "create_workflow_manager",
+    "WorkflowToolset",
+    "create_workflow_tools",
+    "WORKFLOW_CTL_APP_SPEC",
+    "WORKFLOW_CTL_DEFINITION",
+    "create_workflow_cli_tool",
+    "execute_workflow_cli",
 ]
 
 
