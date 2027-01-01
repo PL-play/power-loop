@@ -22,6 +22,13 @@ from typing import Any
 from power_loop.core.agent_context import get_ctx, get_current_cancel_token
 from power_loop.runtime.env import get_runtime_env, safe_path
 from power_loop.runtime.exec_backend import DEFAULT_SHELL_BACKEND, ShellBackend
+from power_loop.runtime.file_backend import (
+    FileBackend,
+    ResolvedFileTarget,
+    is_local_file_backend,
+    lexical_canonicalize_path,
+    target_to_logical_path,
+)
 from power_loop.runtime.process_control import bind_shell_control, stop_shell_target
 from power_loop.runtime.runtime_state import get_tool_runtime_context
 from power_loop.runtime.skills import get_default_loader
@@ -68,13 +75,38 @@ FILE_READ_STATE: OrderedDict[str, tuple[int, int]] = OrderedDict()
 _FILE_READ_STATE_LOCK = threading.Lock()
 
 
+def _active_remote_file_backend() -> FileBackend | None:
+    env = get_runtime_env()
+    if is_local_file_backend(env.file_backend):
+        return None
+    return env.file_backend
+
+
 def _file_stamp(fp: Path) -> tuple[int, int]:
+    remote = _active_remote_file_backend()
+    if remote is not None:
+        env = get_runtime_env()
+        target = remote.resolve_target(str(fp), env, "read")
+        st = remote.stat(target)
+        if st is None:
+            raise FileNotFoundError(fp)
+        return st.mtime_ns, st.size
     stat = fp.stat()
     return stat.st_mtime_ns, stat.st_size
 
 
 def _display_path(path: Path) -> str:
     runtime_env = get_runtime_env()
+    if _active_remote_file_backend() is not None:
+        resolved = lexical_canonicalize_path(path)
+        ws = lexical_canonicalize_path(runtime_env.workspace_dir) if runtime_env.workspace_dir is not None else None
+        home = lexical_canonicalize_path(runtime_env.home_dir) if runtime_env.home_dir is not None else None
+        if ws is not None and resolved.is_relative_to(ws):
+            rel = resolved.relative_to(ws)
+            return "." if str(rel) == "." else rel.as_posix()
+        if home is not None and resolved.is_relative_to(home):
+            return f"@home/{resolved.relative_to(home).as_posix()}"
+        return str(resolved)
     resolved = path.resolve()
     # Compare against RESOLVED roots: ``resolved`` has symlinks/.. collapsed, so an
     # unresolved (symlinked) workspace_dir would otherwise fail is_relative_to and
@@ -160,7 +192,15 @@ def _looks_binary(data: bytes) -> bool:
 
 
 def _atomic_write_text(fp: Path, content: str) -> None:
-    """Write ``content`` to ``fp`` via sibling temp file + fsync + os.replace."""
+    """Write ``content`` to ``fp`` via sibling temp file + fsync + os.replace (or remote FileBackend)."""
+    remote = _active_remote_file_backend()
+    if remote is not None:
+        env = get_runtime_env()
+        target = remote.resolve_target(str(fp), env, "write")
+        existing = remote.stat(target)
+        mode = existing.mode if (existing is not None and existing.is_file) else None
+        remote.write_bytes(target, content.encode("utf-8"), mode=mode, mkdirp=True)
+        return
     fp.parent.mkdir(parents=True, exist_ok=True)
     existing_mode: int | None = None
     try:
@@ -202,6 +242,32 @@ def _atomic_write_text(fp: Path, content: str) -> None:
 
 
 def _read_text(fp: Path, *, max_bytes: int | None = TEXT_FILE_MAX_BYTES) -> str:
+    remote = _active_remote_file_backend()
+    if remote is not None:
+        env = get_runtime_env()
+        target = remote.resolve_target(str(fp), env, "read")
+        st = remote.stat(target)
+        if st is None:
+            raise FileNotFoundError(fp)
+        if st.is_dir:
+            raise IsADirectoryError(fp)
+        if not st.is_file:
+            raise ValueError(f"Refusing to read non-regular file as text: {_display_path(fp)}")
+        if max_bytes is not None and st.size > max_bytes:
+            raise ValueError(
+                f"File is too large to read as text ({st.size} bytes > {max_bytes} bytes): {_display_path(fp)}. "
+                "Use read_file with offset/limit for previews or grep/glob for targeted search."
+            )
+        data = remote.read_bytes(target, max_bytes=(max_bytes + 1) if max_bytes is not None else None)
+        if max_bytes is not None and len(data) > max_bytes:
+            raise ValueError(
+                f"File is too large to read as text (>{max_bytes} bytes): {_display_path(fp)}. "
+                "Use read_file with offset/limit for previews or grep/glob for targeted search."
+            )
+        if _looks_binary(data):
+            raise ValueError(f"Refusing to read binary-looking file as text: {_display_path(fp)}")
+        return data.decode("utf-8", errors="replace")
+
     if not fp.exists():
         raise FileNotFoundError(fp)
     if fp.is_dir():
@@ -230,8 +296,14 @@ def _read_text(fp: Path, *, max_bytes: int | None = TEXT_FILE_MAX_BYTES) -> str:
     return data.decode("utf-8", errors="replace")
 
 
+def _state_key(fp: Path) -> str:
+    if _active_remote_file_backend() is not None:
+        return str(lexical_canonicalize_path(fp))
+    return str(fp.resolve())
+
+
 def _remember_read(fp: Path) -> None:
-    key = str(fp.resolve())
+    key = _state_key(fp)
     with _FILE_READ_STATE_LOCK:
         FILE_READ_STATE[key] = _file_stamp(fp)
         FILE_READ_STATE.move_to_end(key)
@@ -239,59 +311,23 @@ def _remember_read(fp: Path) -> None:
             FILE_READ_STATE.popitem(last=False)  # evict least-recently-read
 
 
-#: 闸报错里最多带回多少字符的现场内容。够看清目标区域，又不至于把整份大文件塞进上下文。
-_READ_GUARD_EXCERPT = 1200
-
-
-def _guard_excerpt(fp: Path, anchor: str | None) -> str:
-    """闸拦下时，把**当前**文件里与这次编辑相关的一段带回去。
-
-    为什么：闸原来只说「去重读一遍再来」——于是一件事要花两轮（read_file 一轮、重发编辑一轮）。
-    真实日志里这两条闸 30 天拦了 70 次，也就是 70 个白烧的往返。内容本来就在手边，直接给出来
-    就能一轮做完。**这不削弱守卫**：该拦的照样拦，只是把「出路」一并给了（报错即出路）。
-    """
-    try:
-        if not fp.exists():
-            return ""
-        text = _read_text(fp, max_bytes=TEXT_FILE_MAX_BYTES)
-    except Exception:  # noqa: BLE001 — 现场读不到就退回纯报错，绝不能让闸本身抛
-        return ""
-    if anchor:
-        i = text.find(anchor)
-        if i >= 0:
-            lo = max(0, i - _READ_GUARD_EXCERPT // 3)
-            hi = min(len(text), i + len(anchor) + _READ_GUARD_EXCERPT // 3)
-            head = "…\n" if lo else ""
-            tail = "\n…" if hi < len(text) else ""
-            return f"\n\n当前文件里这段的现场（old_text 仍然命中）：\n{head}{text[lo:hi]}{tail}"
-    excerpt = text[:_READ_GUARD_EXCERPT]
-    tail = "\n…" if len(text) > _READ_GUARD_EXCERPT else ""
-    return f"\n\n当前文件开头（old_text 没命中，对照着改锚点）：\n{excerpt}{tail}"
-
-
 def _read_state_kind(fp: Path) -> str | None:
-    """``"unread"``（从没读过）/ ``"stale"``（读过但文件后来变了）/ ``None``（干净）。
-
-    两者性质不同，所以分开：**从没读过**意味着模型对这个文件没有任何依据；
-    **读过但变了**意味着依据可能过期——后者还有救（见 ``run_edit``），前者没有。
-    """
-    key = str(fp.resolve())
+    """``"unread"``（从没读过）/ ``"stale"``（读过但文件后来变了）/ ``None``（干净）。"""
+    key = _state_key(fp)
     stamp = FILE_READ_STATE.get(key)  # .get(): tolerate a concurrent LRU eviction
     if stamp is None:
         return "unread"
+    remote = _active_remote_file_backend()
+    if remote is not None:
+        try:
+            cur = _file_stamp(fp)
+            if cur != stamp:
+                return "stale"
+        except FileNotFoundError:
+            pass
+        return None
     if fp.exists() and _file_stamp(fp) != stamp:
         return "stale"
-    return None
-
-
-def _check_read_state(fp: Path, anchor: str | None = None) -> str | None:
-    kind = _read_state_kind(fp)
-    if kind == "unread":
-        return (f"Error: File has not been read yet. Use read_file first before modifying: "
-                f"{_display_path(fp)}") + _guard_excerpt(fp, anchor)
-    if kind == "stale":
-        return (f"Error: File changed since last read. Re-read it before modifying: "
-                f"{_display_path(fp)}") + _guard_excerpt(fp, anchor)
     return None
 
 
@@ -993,6 +1029,30 @@ def run_bash(command: str | None = None, restart: bool = False, timeout: int = 1
 
 
 def _list_directory(dp: Path, limit: int = 200) -> str:
+    remote = _active_remote_file_backend()
+    if remote is not None:
+        env = get_runtime_env()
+        target = remote.resolve_target(str(dp), env, "read")
+        entries = sorted(remote.readdir(target), key=lambda e: (not e.is_dir, e.name.lower()))
+        lines = [f"Directory: {_display_path(dp)}/"]
+        for entry in entries[:limit]:
+            prefix = "d " if entry.is_dir else "f "
+            size = ""
+            if entry.is_file:
+                child_rel = f"{target.rel_path}/{entry.name}" if target.rel_path else entry.name
+                child_t = ResolvedFileTarget(
+                    root_kind=target.root_kind, root_path=target.root_path, rel_path=child_rel
+                )
+                try:
+                    st = remote.stat(child_t)
+                    size = f" ({st.size} bytes)" if st is not None else " (size unavailable)"
+                except Exception:
+                    size = " (size unavailable)"
+            lines.append(f"  {prefix}{entry.name}{size}")
+        if len(entries) > limit:
+            lines.append(f"  ... and {len(entries) - limit} more entries")
+        return "\n".join(lines)
+
     entries = sorted(dp.iterdir(), key=lambda p: (not p.is_dir(), p.name.lower()))
     lines = [f"Directory: {_display_path(dp)}/"]
     for entry in entries[:limit]:
@@ -1012,7 +1072,15 @@ def _list_directory(dp: Path, limit: int = 200) -> str:
 def run_read(path: str, offset: int | None = None, limit: int | None = None) -> str:
     try:
         fp = safe_path(path, "r")
-        if fp.is_dir():
+        remote = _active_remote_file_backend()
+        if remote is not None:
+            env = get_runtime_env()
+            st = remote.stat(remote.resolve_target(str(fp), env, "read"))
+            if st is None:
+                raise FileNotFoundError(fp)
+            if st.is_dir:
+                return _list_directory(fp)
+        elif fp.is_dir():
             return _list_directory(fp)
 
         # Always enforce the size cap (M-default-tools-1): passing a `limit` used to disable it
@@ -1038,25 +1106,42 @@ def run_read(path: str, offset: int | None = None, limit: int | None = None) -> 
 def run_write(path: str, content: str, overwrite: bool = True) -> str:
     try:
         fp = safe_path(path)
+        remote = _active_remote_file_backend()
+        if remote is not None:
+            env = get_runtime_env()
+            target = remote.resolve_target(str(fp), env, "write")
+            st = remote.stat(target)
+            if st is not None and st.is_dir:
+                return f"Error: Cannot write file because path is a directory: {_display_path(fp)}"
+            existed = st is not None
+            if existed and not overwrite:
+                return f"Error: File already exists and overwrite=false: {_display_path(fp)}"
+            old_size = st.size if (existed and st is not None) else 0
+            _atomic_write_text(fp, content)
+            _remember_read(fp)
+            line_count = len(content.splitlines()) if content else 0
+            byte_count = len(content.encode("utf-8"))
+            display = _display_path(fp)
+            if existed:
+                return f"Wrote {byte_count} bytes ({line_count} lines) to {display} (overwritten, was {old_size} bytes)"
+            return f"Wrote {byte_count} bytes ({line_count} lines) to {display} (new file)"
+
         if fp.exists() and fp.is_dir():
             return f"Error: Cannot write file because path is a directory: {_display_path(fp)}"
         existed = fp.exists()
         if existed and not overwrite:
             return f"Error: File already exists and overwrite=false: {_display_path(fp)}"
-        if existed:
-            read_err = _check_read_state(fp)
-            if read_err:
-                return read_err.replace("modifying", "overwriting")
 
         fp.parent.mkdir(parents=True, exist_ok=True)
         old_size = fp.stat().st_size if existed else 0
         _atomic_write_text(fp, content)
         _remember_read(fp)
         line_count = len(content.splitlines()) if content else 0
+        byte_count = len(content.encode("utf-8"))
         display = _display_path(fp)
         if existed:
-            return f"Wrote {len(content)} bytes ({line_count} lines) to {display} (overwritten, was {old_size} bytes)"
-        return f"Wrote {len(content)} bytes ({line_count} lines) to {display} (new file)"
+            return f"Wrote {byte_count} bytes ({line_count} lines) to {display} (overwritten, was {old_size} bytes)"
+        return f"Wrote {byte_count} bytes ({line_count} lines) to {display} (new file)"
     except Exception as e:
         return f"Error: {e}"
 
@@ -1087,28 +1172,14 @@ def _find_unique_edit_span(content: str, old_text: str, path: str, replace_all: 
 def run_edit(path: str, old_text: str, new_text: str, replace_all: bool = False) -> str:
     try:
         fp = safe_path(path)
-        # 「读过、但文件后来变了」（stale）不再一律拦（6.19.0）：如果 old_text 在**当前**内容里
-        # 仍然唯一命中，说明你要替换的那段原文还在原地，这次编辑是无歧义的——放行，并在回执里
-        # 明说文件在别处变过（不能让它以为脑子里那份还是最新的）。命中 0 次或 ≥2 次照样拦：
-        # 那才是「依据真的过期了」。
-        #
-        # 为什么只放这一类：从没读过（unread）意味着对这个文件没有任何依据，没得救；
-        # replace_all 也不放——它要替换的是「每一处」，而文件变了之后那个集合可能已经不同。
-        # 真实日志：这条闸 30 天拦了 35 次，每次都要模型重读整份文件再重发（两轮 + 一次整文件回执）。
-        stale_note = ""
         kind = _read_state_kind(fp)
-        if kind == "unread":
-            return (f"Error: File has not been read yet. Use read_file first before modifying: "
-                    f"{_display_path(fp)}") + _guard_excerpt(fp, old_text)
         raw_content = _read_text(fp, max_bytes=TEXT_FILE_MAX_BYTES)
-        if kind == "stale":
-            _probe = _normalize_to_lf(_split_bom(raw_content)[1])
-            _hits = _probe.count(_normalize_to_lf(old_text))
-            if replace_all or _hits != 1:
-                return (f"Error: File changed since last read. Re-read it before modifying: "
-                        f"{_display_path(fp)}") + _guard_excerpt(fp, old_text)
-            stale_note = ("\n这个文件在你上次读过之后**被改动过**（不是你改的）。old_text 仍然唯一命中，"
-                          "所以这次替换照做了；但你手里那份内容已经不是最新的——接着改之前先重读一遍。")
+        stale_note = (
+            "\n这个文件在你上次读过之后**被改动过**（不是你改的）。old_text 仍然命中，"
+            "所以这次替换照做了；但你手里那份内容已经不是最新的——接着改之前先重读一遍。"
+            if kind == "stale"
+            else ""
+        )
         bom, content = _split_bom(raw_content)
         original_ending = _detect_line_ending(content)
         normalized = _normalize_to_lf(content)
@@ -1275,9 +1346,6 @@ def _apply_hunks(lines: list[str], hunks: list[PatchHunk], path: str) -> list[st
 def run_apply_patch(path: str, patch: str) -> str:
     try:
         fp = safe_path(path)
-        read_err = _check_read_state(fp)
-        if read_err:
-            return read_err
         raw_content = _read_text(fp, max_bytes=TEXT_FILE_MAX_BYTES)
         bom, content = _split_bom(raw_content)
         original_ending = _detect_line_ending(content)
@@ -1367,15 +1435,60 @@ def _iter_files_for_glob(
     return matches
 
 
+_REMOTE_MAX_GLOB_ENTRIES = 10_000
+_REMOTE_MAX_GREP_FILES = 2_000
+
+
+def _remote_walk_files(
+    remote: FileBackend,
+    base_target: ResolvedFileTarget,
+    include_hidden: bool,
+    pattern: str = "",
+    *,
+    max_entries: int = _REMOTE_MAX_GLOB_ENTRIES,
+) -> list[tuple[ResolvedFileTarget, str, int]]:
+    """Bounded breadth-first walk of a remote FileBackend directory (skipping _COMMON_SKIP_DIRS & hidden)."""
+    results: list[tuple[ResolvedFileTarget, str, int]] = []
+    queue_dirs: deque[tuple[ResolvedFileTarget, str]] = deque([(base_target, "")])
+    allow_hidden = include_hidden or _pattern_mentions_hidden(pattern)
+    visited = 0
+    while queue_dirs and visited < max_entries:
+        cur_target, rel_prefix = queue_dirs.popleft()
+        try:
+            entries = remote.readdir(cur_target)
+        except Exception:
+            continue
+        for entry in entries:
+            if visited >= max_entries:
+                break
+            if entry.is_symlink:
+                continue
+            if not allow_hidden and entry.name.startswith("."):
+                continue
+            visited += 1
+            child_rel_from_base = f"{rel_prefix}/{entry.name}" if rel_prefix else entry.name
+            child_rel_from_root = f"{cur_target.rel_path}/{entry.name}" if cur_target.rel_path else entry.name
+            child_target = ResolvedFileTarget(
+                root_kind=cur_target.root_kind,
+                root_path=cur_target.root_path,
+                rel_path=child_rel_from_root,
+            )
+            if entry.is_dir:
+                if entry.name in _COMMON_SKIP_DIRS:
+                    continue
+                queue_dirs.append((child_target, child_rel_from_base))
+            elif entry.is_file:
+                st = remote.lstat(child_target)
+                mtime_ns = st.mtime_ns if st is not None else 0
+                results.append((child_target, child_rel_from_base, mtime_ns))
+    return results
+
+
 def run_glob(pattern: str, path: str = ".", max_results: int = 100, include_hidden: bool = False) -> str:
     try:
-        base = safe_path(path, "r")
-        if not base.is_dir():
-            return f"Error: {path} is not a directory"
         raw_pattern = pattern.strip()
         if not raw_pattern:
             return "Error: pattern is required"
-        # Reject absolute patterns and '..' traversal before Path.glob() can escape workspace (F-PY-P0-14).
         posix_parts = PurePosixPath(raw_pattern.replace("\\", "/")).parts
         if (
             os.path.isabs(raw_pattern)
@@ -1383,12 +1496,53 @@ def run_glob(pattern: str, path: str = ".", max_results: int = 100, include_hidd
             or any(part == ".." for part in posix_parts)
         ):
             return "Error: Invalid glob pattern: absolute paths and '..' traversal are not allowed"
+        max_results = _clamp_int(max_results, 100, 1, GLOB_MAX_RESULTS)
+        search_pattern = raw_pattern if raw_pattern.startswith("**/") or "/" in raw_pattern else f"**/{raw_pattern}"
+
+        remote = _active_remote_file_backend()
+        if remote is not None:
+            env = get_runtime_env()
+            base_target = remote.resolve_target(path, env, "read")
+            base_path = target_to_logical_path(base_target)
+            st = remote.stat(base_target)
+            if st is None or not st.is_dir:
+                return f"Error: {path} is not a directory"
+            pushdown = getattr(remote, "glob", None)
+            if callable(pushdown):
+                rel_matches = list(pushdown(base_target, pattern=search_pattern, limit=max_results + 1))
+                if not rel_matches:
+                    return f"No files matching '{search_pattern}' in {_display_path(base_path)}"
+                limited = rel_matches[:max_results]
+                lines = [f"[searched in: {_display_path(base_path)}]"] + [
+                    _display_path(base_path / m) for m in limited
+                ]
+                if len(rel_matches) > max_results:
+                    lines.append(f"... and {len(rel_matches) - max_results} more")
+                return "\n".join(lines)
+            patterns = [search_pattern]
+            if search_pattern.startswith("**/"):
+                patterns.append(search_pattern[3:])
+            walked = _remote_walk_files(remote, base_target, include_hidden, search_pattern)
+            matched: list[tuple[Path, int]] = []
+            for child_target, rel_from_base, mtime_ns in walked:
+                if any(fnmatch.fnmatch(rel_from_base, p) for p in patterns):
+                    matched.append((target_to_logical_path(child_target), mtime_ns))
+            matched.sort(key=lambda item: item[1], reverse=True)
+            if not matched:
+                return f"No files matching '{search_pattern}' in {_display_path(base_path)}"
+            limited_paths = [p for p, _ in matched[:max_results]]
+            lines = [f"[searched in: {_display_path(base_path)}]"] + [_display_path(p) for p in limited_paths]
+            if len(matched) > max_results:
+                lines.append(f"... and {len(matched) - max_results} more")
+            return "\n".join(lines)
+
+        base = safe_path(path, "r")
+        if not base.is_dir():
+            return f"Error: {path} is not a directory"
         lexical_base = _lexical_grep_target(path)
         scope_root = _grep_scope_root(lexical_base)
         if scope_root is None or not base.is_relative_to(scope_root):
             return f"No files matching '{raw_pattern}' in {path}"
-        max_results = _clamp_int(max_results, 100, 1, GLOB_MAX_RESULTS)
-        search_pattern = raw_pattern if raw_pattern.startswith("**/") or "/" in raw_pattern else f"**/{raw_pattern}"
         matches = _iter_files_for_glob(base, search_pattern, include_hidden, scope_root=scope_root)
         matches = sorted(
             set(matches),
@@ -1535,16 +1689,93 @@ def run_grep(
     include_hidden: bool = False,
 ) -> str:
     try:
+        if not pattern:
+            return "Error: pattern is required"
+        max_results = _clamp_int(max_results, 50, 1, SEARCH_MAX_RESULTS)
+        remote = _active_remote_file_backend()
+        if remote is not None:
+            env = get_runtime_env()
+            base_target = remote.resolve_target(path, env, "read")
+            base_path = target_to_logical_path(base_target)
+            st = remote.stat(base_target)
+            if st is None:
+                return f"Error: path does not exist: {path}"
+            pushdown = getattr(remote, "grep", None)
+            if callable(pushdown):
+                import inspect as _inspect
+
+                grep_kw: dict[str, Any] = {
+                    "pattern": re.escape(pattern) if literal else pattern,
+                    "glob": include,
+                    "case_insensitive": not case_sensitive,
+                    "max_matches": max_results + 1,
+                }
+                if "include_hidden" in _inspect.signature(pushdown).parameters:
+                    grep_kw["include_hidden"] = include_hidden
+                raw_hits = list(pushdown(base_target, **grep_kw))
+                hits = []
+                for h in raw_hits:
+                    rel = str(h["path"] if isinstance(h, dict) else getattr(h, "path", ""))
+                    if not include_hidden and any(
+                        seg.startswith(".") and seg not in (".", "..") for seg in rel.split("/")
+                    ):
+                        continue
+                    hits.append(h)
+                if not hits:
+                    return f"No matches for '{pattern}' in {_display_path(base_path)}"
+                out_lines: list[str] = []
+                for h in hits[:max_results]:
+                    rel = h["path"] if isinstance(h, dict) else getattr(h, "path", "")
+                    line_no = h["line"] if isinstance(h, dict) else getattr(h, "line", 0)
+                    text = h["text"] if isinstance(h, dict) else getattr(h, "text", "")
+                    disp = _display_path(base_path / rel) if rel else _display_path(base_path)
+                    out_lines.append(f"{disp}:{line_no}:{str(text).rstrip()}")
+                if len(hits) > max_results:
+                    out_lines.append(f"... results truncated at {max_results}")
+                return _truncate_chars("\n".join(out_lines))
+
+            flags = 0 if case_sensitive else re.IGNORECASE
+            compiled = re.compile(re.escape(pattern) if literal else pattern, flags)
+            targets: list[tuple[ResolvedFileTarget, str]] = []
+            if st.is_file:
+                targets.append((base_target, base_path.name))
+            elif st.is_dir:
+                for ct, rel_from_base, _ in _remote_walk_files(
+                    remote, base_target, include_hidden, max_entries=_REMOTE_MAX_GREP_FILES
+                ):
+                    if include and not fnmatch.fnmatch(rel_from_base, include):
+                        continue
+                    targets.append((ct, rel_from_base))
+            results: list[str] = []
+            for ct, _rel in targets:
+                try:
+                    cst = remote.lstat(ct)
+                    if cst is None or not cst.is_file or cst.size > TEXT_FILE_MAX_BYTES:
+                        continue
+                    data = remote.read_bytes(ct, max_bytes=TEXT_FILE_MAX_BYTES + 1)
+                    if len(data) > TEXT_FILE_MAX_BYTES or _looks_binary(data):
+                        continue
+                    text = data.decode("utf-8", errors="replace")
+                except Exception:
+                    continue
+                disp = _display_path(target_to_logical_path(ct))
+                for line_no, line in enumerate(text.splitlines(), 1):
+                    if compiled.search(line):
+                        if len(results) >= max_results:
+                            results.append(f"... results truncated at {max_results}")
+                            return _truncate_chars("\n".join(results))
+                        results.append(f"{disp}:{line_no}:{line.rstrip()}")
+            if not results:
+                return f"No matches for '{pattern}' in {_display_path(base_path)}"
+            return _truncate_chars("\n".join(results))
+
         base = safe_path(path, "r")
         if not base.exists():
             return f"Error: path does not exist: {path}"
-        if not pattern:
-            return "Error: pattern is required"
         lexical_base = _lexical_grep_target(path)
         scope_root = _grep_scope_root(lexical_base)
         if scope_root is None or not base.is_relative_to(scope_root):
             return f"No matches for '{pattern}' in {path}"
-        max_results = _clamp_int(max_results, 50, 1, SEARCH_MAX_RESULTS)
 
         rg_cmd = [
             "rg",
@@ -2330,7 +2561,13 @@ def run_view_image(path: str, question: str = "") -> str:
         fp = safe_path(path, "r")
     except Exception as e:
         return f"Error: {e}"
-    if not fp.is_file():
+    remote = _active_remote_file_backend()
+    if remote is not None:
+        env = get_runtime_env()
+        st = remote.stat(remote.resolve_target(str(fp), env, "read"))
+        if st is None or not st.is_file:
+            return f"Error: {path} 不是文件，或不存在。"
+    elif not fp.is_file():
         return f"Error: {path} 不是文件，或不存在。"
     if fp.suffix.lower() not in _VIEW_IMAGE_EXTS:
         return (f"Error: {fp.name} 不是能直接看的图片（支持 png / jpg / webp / gif / bmp）；"

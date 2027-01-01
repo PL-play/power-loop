@@ -9,6 +9,13 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from power_loop.runtime.exec_backend import ShellBackend
+from power_loop.runtime.file_backend import (
+    DEFAULT_FILE_BACKEND,
+    FileBackend,
+    is_local_file_backend,
+    lexical_canonicalize_path,
+    target_to_logical_path,
+)
 
 if TYPE_CHECKING:
     from power_loop.runtime.blackboard import Blackboard
@@ -30,6 +37,10 @@ class RuntimeEnv:
     # (LocalShellBackend). A host that runs untrusted shell can inject a
     # sandboxing backend here; see runtime.exec_backend.
     shell_backend: ShellBackend | None = None
+    # Pluggable filesystem backend (Design 294). None => local host filesystem
+    # (LocalFileBackend). A diskless host injects a remote FileBackend here so
+    # file/search/skill tools and multimodal attachments never touch host disk.
+    file_backend: FileBackend | None = None
     # Explicit factory binding stop operations to the original execution target.
     process_control: object = None
     # Shared coordination board for agents that share ``blackboard_id``, and this
@@ -63,11 +74,14 @@ class RuntimeEnv:
         workspace_dir: str | Path | None = None,
         home_dir: str | Path | None = None,
         skills_dir: str | Path | None = None,
+        file_backend: FileBackend | None = None,
     ) -> RuntimeEnv:
+        lexical = not is_local_file_backend(file_backend)
         return cls(
-            workspace_dir=_resolve_optional_path(workspace_dir, "POWER_LOOP_WORKSPACE"),
-            home_dir=_resolve_optional_path(home_dir, "POWER_LOOP_HOME"),
-            skills_dir=_resolve_optional_path(skills_dir, "POWER_LOOP_SKILLS_DIR"),
+            workspace_dir=_resolve_optional_path(workspace_dir, "POWER_LOOP_WORKSPACE", lexical=lexical),
+            home_dir=_resolve_optional_path(home_dir, "POWER_LOOP_HOME", lexical=lexical),
+            skills_dir=_resolve_optional_path(skills_dir, "POWER_LOOP_SKILLS_DIR", lexical=lexical),
+            file_backend=file_backend,
         )
 
     def require_workspace_dir(self) -> Path:
@@ -103,10 +117,12 @@ class RuntimeEnv:
         return tuple(roots)
 
 
-def _resolve_optional_path(explicit: str | Path | None, env_key: str) -> Path | None:
+def _resolve_optional_path(explicit: str | Path | None, env_key: str, *, lexical: bool = False) -> Path | None:
     raw = explicit if explicit is not None else (os.environ.get(env_key) or "").strip()
     if raw is None or str(raw).strip() == "":
         return None
+    if lexical:
+        return lexical_canonicalize_path(raw)
     return Path(raw).expanduser().resolve()
 
 
@@ -127,84 +143,17 @@ def runtime_env_context(env: RuntimeEnv) -> Iterator[None]:
         _CURRENT_RUNTIME_ENV.reset(token)
 
 
-def _is_in_home_rw_allowlist(path: Path, env: RuntimeEnv) -> bool:
-    resolved = path.resolve()
-    for allowed_root in env.home_rw_allowlist:
-        try:
-            if resolved.is_relative_to(allowed_root.resolve()):
-                return True
-        except Exception:
-            continue
-    return False
-
-
-def _read_only_root_of(path: Path, env: RuntimeEnv) -> Path | None:
-    for root in env.read_only_roots:
-        try:
-            r = root.resolve()
-            if path.is_relative_to(r):
-                return r
-        except Exception:
-            continue
-    return None
-
-
 def safe_path(p: str, purpose: str = "rw", *, env: RuntimeEnv | None = None) -> Path:
     """Resolve ``p`` inside the directories this runtime may touch.
 
     ``purpose`` is "r" for read-only access; anything else ("rw", "w") means the caller may
-    write. Paths under ``RuntimeEnv.read_only_roots`` resolve only for "r".
+    write. Paths under ``RuntimeEnv.read_only_roots`` or non-workspace ``skills_dir`` resolve
+    only for "r".
     """
     runtime_env = env if env is not None else get_runtime_env()
-    # Resolve the workspace before comparing: ``candidate`` below is always resolved
-    # (symlinks + ``..`` collapsed), so the boundary check must compare against an
-    # equally-canonical workspace. A directly-constructed RuntimeEnv may carry an
-    # unresolved/symlinked workspace_dir (``from_env`` resolves, direct construction
-    # does not); without this, a symlinked workspace (e.g. macOS /tmp→/private/tmp)
-    # would reject every legitimate in-workspace path.
-    workspace_dir = runtime_env.require_workspace_dir().resolve()
-    home_dir = runtime_env.home_dir.resolve() if runtime_env.home_dir is not None else None
-
-    raw_input = (p or "").strip()
-    if not raw_input:
-        raise ValueError("Path is required")
-
-    if raw_input.startswith("@workspace/"):
-        candidate = (workspace_dir / raw_input[len("@workspace/") :]).resolve()
-    elif raw_input.startswith("@home/"):
-        candidate = (runtime_env.require_home_dir().resolve() / raw_input[len("@home/") :]).resolve()
-    else:
-        raw = Path(raw_input).expanduser()
-        if raw.is_absolute():
-            candidate = raw.resolve()
-        else:
-            candidate = (workspace_dir / raw).resolve()
-
-    ro_root = _read_only_root_of(candidate, runtime_env)
-    if ro_root is not None:
-        if purpose == "r":
-            return candidate
-        raise ValueError(
-            f"{p} is under a read-only directory ({ro_root}): it can be read, not written. "
-            "Write your own files in the workspace instead."
-        )
-
-    if candidate.is_relative_to(workspace_dir):
-        return candidate
-
-    if home_dir is not None and candidate.is_relative_to(home_dir):
-        if _is_in_home_rw_allowlist(candidate, runtime_env):
-            return candidate
-        raise ValueError(
-            f"Access to POWER_LOOP_HOME is restricted. Workspace is at {workspace_dir}, "
-            f"home is at {runtime_env.home_dir}. Use relative paths, @workspace/<path>, "
-            "or an allowlisted @home/.cache, @home/logs, or skills path."
-        )
-
-    raise ValueError(
-        f"Path escapes allowed directories: {p}. "
-        f"Workspace: {workspace_dir}. Use relative paths or @workspace/<path>."
-    )
+    backend = runtime_env.file_backend if runtime_env.file_backend is not None else DEFAULT_FILE_BACKEND
+    target = backend.resolve_target(p, runtime_env, "read" if purpose == "r" else "write")
+    return target_to_logical_path(target)
 
 
 __all__ = [

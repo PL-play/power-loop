@@ -1942,6 +1942,21 @@ class RuntimeWorker:
         batch = preclaimed_batch
         normal_final = None
         driver_requeue = False
+        before_final_ran = False
+        before_final_err: str | None = None
+
+        async def _run_before_final_once() -> None:
+            nonlocal before_final_ran, before_final_err
+            if before_final_ran or env is None or env.on_before_final is None:
+                return
+            if ownership is not None and ownership.lost:
+                raise SessionLeaseLost(sid)
+            before_final_ran = True
+            try:
+                await env.on_before_final()
+            except Exception as bf_exc:
+                before_final_err = str(bf_exc) or type(bf_exc).__name__
+                raise
 
         async def _flush_output():
             nonlocal output_task, on_delta
@@ -2239,6 +2254,7 @@ class RuntimeWorker:
                         # recovery settle this input without publishing a false final.
                         log.exception("managed effect checkpoint unconfirmed for %s", sid)
                         return
+                    await _run_before_final_once()
                     ctx.finalizing = True
                     try:
                         final_batch = await self.inputs.final(
@@ -2310,6 +2326,7 @@ class RuntimeWorker:
                         structured = parse_structured(result.final_text, schema=schema)
                     except StructuredOutputError as exc:
                         status, error, error_code = "failed", f"structured_output: {exc}", "structured_output"
+                await _run_before_final_once()
                 ctx.finalizing = True
                 try:
                     final_batch = await self.inputs.final(
@@ -2358,26 +2375,72 @@ class RuntimeWorker:
                 if not ctx.output.full():
                     ctx.output.put_nowait({"kind": "gap", "session_id": sid})
         except CancellationRequested:
+            if ownership is not None and ownership.lost:
+                return
             if batch is not None:
+                try:
+                    await _run_before_final_once()
+                except SessionLeaseLost:
+                    if ownership is not None:
+                        ownership.lose()
+                    return
+                except Exception as bf_exc:
+                    log.exception("on_before_final failed during cancellation for %s", sid)
+                    await self._final_failed(
+                        batch,
+                        "internal_error",
+                        f"cancelled; on_before_final failed: {bf_exc}",
+                        ctx=ctx,
+                        before_notify=_flush_output,
+                    )
+                    return
                 await self._final_cancelled(batch, ctx, before_notify=_flush_output)
         except RuntimeRequestError as exc:
+            if ownership is not None and ownership.lost:
+                return
             # Domain refusal before any model/tool call (e.g. projection_unavailable) keeps its
             # code and diagnostic detail instead of becoming a generic internal_error.
             log.warning("session send stopped for %s: %s", sid, exc)
             if batch is not None:
-                await self._final_failed(batch, exc.code, str(exc), ctx=ctx, before_notify=_flush_output)
+                err_msg = str(exc)
+                if not before_final_ran and env is not None and env.on_before_final is not None:
+                    try:
+                        await _run_before_final_once()
+                    except SessionLeaseLost:
+                        if ownership is not None:
+                            ownership.lose()
+                        return
+                    except Exception as bf_exc:
+                        err_msg = f"{err_msg}; on_before_final failed: {bf_exc}"
+                await self._final_failed(batch, exc.code, err_msg, ctx=ctx, before_notify=_flush_output)
         except asyncio.CancelledError:
             if ctx is not None and ctx.shutdown_interrupted:
                 batch = None
             raise
         except Exception:
+            if ownership is not None and ownership.lost:
+                return
             if ctx is not None and ctx.shutdown_interrupted:
                 log.warning("session send interrupted by shutdown timeout for %s", sid)
                 batch = None
             else:
                 log.exception("session send failed for %s", sid)
                 if batch is not None and not (ctx is not None and ctx.finalized):
-                    await self._final_failed(batch, "internal_error", "session send raised", ctx=ctx, before_notify=_flush_output)
+                    err_msg = (
+                        f"on_before_final failed: {before_final_err}"
+                        if before_final_err is not None
+                        else "session send raised"
+                    )
+                    if not before_final_ran and env is not None and env.on_before_final is not None:
+                        try:
+                            await _run_before_final_once()
+                        except SessionLeaseLost:
+                            if ownership is not None:
+                                ownership.lose()
+                            return
+                        except Exception as bf_exc:
+                            err_msg = f"{err_msg}; on_before_final failed: {bf_exc}"
+                    await self._final_failed(batch, "internal_error", err_msg, ctx=ctx, before_notify=_flush_output)
         finally:
             try:
                 try:

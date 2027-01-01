@@ -15,7 +15,7 @@ Stability tiers
 无版本承诺，可随时变更或删除。
 """
 
-__version__ = "14.18.0"
+__version__ = "14.18.1"
 
 # Public LLM contract (SDK-free) re-exported so callers (e.g. writing llm.* hooks or
 # a custom LLMService) don't reach into the internal vendored transport package (H3.4).
@@ -35,7 +35,7 @@ from power_loop._vendor.llm_client.interface import (
     LLMTokenUsage,
     OpenAICompatibleChatConfig,
 )
-from power_loop._vendor.llm_client.multimodal import create_attachment_ref
+from power_loop._vendor.llm_client.multimodal import AttachmentReader, create_attachment_ref
 from power_loop.agent.follow_up import InboxItem
 
 # Design 203: the single ID-addressed execution API (11.0).
@@ -249,6 +249,19 @@ from power_loop.runtime.exec_backend import (
     DEFAULT_SHELL_BACKEND,
     LocalShellBackend,
     ShellBackend,
+)
+from power_loop.runtime.file_backend import (
+    DEFAULT_FILE_BACKEND,
+    DirEntry,
+    FileBackend,
+    FileRootKind,
+    FileStat,
+    LocalFileBackend,
+    ResolvedFileTarget,
+    is_local_file_backend,
+    lexical_canonicalize_path,
+    lexical_resolve_target,
+    target_to_logical_path,
 )
 from power_loop.runtime.fold import (
     AgenticFold,
@@ -639,6 +652,10 @@ __all__ += [
     "Receipt", "Status", "Result", "ShutdownResult", "RuntimeRequestError", "CapacityError", "WaitTimeout", "StoreError",
     "MessageTransport", "MemoryMessageTransport", "DatabasePollingTransport",
     "TransportPacket", "TransportCapabilities", "SubscriptionSpec", "PublishReceipt",
+    "FileBackend", "LocalFileBackend", "DEFAULT_FILE_BACKEND",
+    "FileRootKind", "ResolvedFileTarget", "FileStat", "DirEntry",
+    "is_local_file_backend", "lexical_canonicalize_path", "lexical_resolve_target", "target_to_logical_path",
+    "AttachmentReader",
 ]
 
 # Session-native public row/enumeration contracts.

@@ -33,10 +33,15 @@ def test_write_read_and_overwrite_guard(tmp_path: Path) -> None:
     assert "1|alpha" in str(read)
     assert "2|beta" in str(read)
 
-    # External modification invalidates the optimistic read stamp.
+    # overwrite=False still refuses to clobber an existing file.
+    blocked = registry.invoke("write_file", {"path": f"{rel}/note.txt", "content": "nope\n", "overwrite": False})
+    assert "overwrite=false" in str(blocked).lower()
+
+    # Default overwrite=True succeeds even after external modification without re-reading.
     (root / "note.txt").write_text("changed outside\n", encoding="utf-8")
-    blocked = registry.invoke("write_file", {"path": f"{rel}/note.txt", "content": "overwrite\n"})
-    assert "changed since last read" in str(blocked).lower()
+    overwritten = registry.invoke("write_file", {"path": f"{rel}/note.txt", "content": "overwrite\n"})
+    assert "overwritten" in str(overwritten)
+    assert (root / "note.txt").read_text(encoding="utf-8") == "overwrite\n"
 
 
 def test_edit_requires_unique_exact_text_and_returns_diff(tmp_path: Path) -> None:
@@ -282,46 +287,42 @@ def test_identical_edit_is_a_no_op_not_an_error(tmp_path: Path) -> None:
     assert (root / "same.txt").read_text() == "alpha\nbeta\n"   # 文件真的没被动
 
 
-def test_read_guard_errors_carry_the_current_region(tmp_path: Path) -> None:
-    """闸原来只说「去重读一遍再来」——一件事花两轮（read 一轮、重发编辑一轮）。
-    真实日志里这两条闸 30 天拦了 70 次 = 70 个白烧的往返。内容就在手边，直接给出来
-    就能一轮做完。**守卫不变**：该拦的照样拦，只是把出路一并给了。"""
+def test_unread_write_edit_and_patch_succeed_without_prior_read(tmp_path: Path) -> None:
+    """Unread files can be overwritten, edited, and patched directly without a prior read_file."""
     registry = create_default_tool_registry(workspace_dir=tmp_path)
     root = _sandbox(tmp_path)
     rel = root.relative_to(tmp_path).as_posix()
-    target = f"{rel}/guard.txt"
-    (root / "guard.txt").write_text("head line\nANCHOR HERE\ntail line\n", encoding="utf-8")
+    target = f"{rel}/fresh.txt"
+    (root / "fresh.txt").write_text("head line\nANCHOR HERE\ntail line\n", encoding="utf-8")
 
-    # ① 从没读过：照样拦，但把现场带上
-    never = str(registry.invoke("edit_file",
-                                {"path": target, "old_text": "ANCHOR HERE", "new_text": "X"}))
-    assert never.startswith("Error") and "has not been read" in never
-    assert "ANCHOR HERE" in never and "old_text 仍然命中" in never
+    # ① Unread edit_file succeeds when old_text matches uniquely
+    edited = str(registry.invoke("edit_file", {"path": target, "old_text": "ANCHOR HERE", "new_text": "UPDATED"}))
+    assert edited.startswith("Edited ")
+    assert (root / "fresh.txt").read_text(encoding="utf-8") == "head line\nUPDATED\ntail line\n"
 
-    # ② 读过之后被外部改动、且锚点变得有歧义：仍然拦 + 带现场
-    #    （锚点仍唯一命中的那一类已在 6.19.0 放行，见 test_stale_edit_goes_through_...）
-    registry.invoke("read_file", {"path": target})
-    (root / "guard.txt").write_text("head line\nANCHOR HERE\nANCHOR HERE\n", encoding="utf-8")
-    stale = str(registry.invoke("edit_file",
-                                {"path": target, "old_text": "ANCHOR HERE", "new_text": "X"}))
-    assert stale.startswith("Error") and "changed since last read" in stale
-    assert "ANCHOR HERE" in stale        # 带回的是**当前**内容，不是它读过的旧版
+    # ② Unread apply_patch succeeds when context hunks match uniquely
+    FILE_READ_STATE.clear()
+    patched = str(
+        registry.invoke(
+            "apply_patch",
+            {
+                "path": target,
+                "patch": "@@ -1,3 +1,3 @@\n head line\n-UPDATED\n+PATCHED\n tail line",
+            },
+        )
+    )
+    assert patched.startswith("Patched ")
+    assert (root / "fresh.txt").read_text(encoding="utf-8") == "head line\nPATCHED\ntail line\n"
 
-    # ③ 闸拦下、且锚点在当前文件里根本找不到：退回给文件开头，让它对照着改锚点
-    #    （用一个从没读过的新文件——读过之后状态就干净了，走不到闸）
-    (root / "other.txt").write_text("some other head\nbody\n", encoding="utf-8")
-    gone = str(registry.invoke("edit_file", {"path": f"{rel}/other.txt",
-                                             "old_text": "NOT THERE", "new_text": "X"}))
-    assert gone.startswith("Error") and "old_text 没命中" in gone
-    assert "some other head" in gone
+    # ③ Unread write_file overwrites cleanly by default
+    FILE_READ_STATE.clear()
+    written = str(registry.invoke("write_file", {"path": target, "content": "brand new\n"}))
+    assert "overwritten" in written
+    assert (root / "fresh.txt").read_text(encoding="utf-8") == "brand new\n"
 
 
 def test_stale_edit_goes_through_when_the_anchor_still_matches_uniquely(tmp_path: Path) -> None:
-    """「读过、但文件后来变了」不再一律拦（6.19.0）。
-
-    old_text 在**当前**内容里仍然唯一命中 = 你要替换的那段原文还在原地，这次编辑无歧义。
-    真实日志里这条闸 30 天拦了 35 次，每次都要模型重读整份文件再重发（两轮 + 一次整文件回执）。
-    """
+    """When a previously read file changed externally, edit_file succeeds and includes a non-blocking notice."""
     registry = create_default_tool_registry(workspace_dir=tmp_path)
     root = _sandbox(tmp_path)
     rel = root.relative_to(tmp_path).as_posix()
@@ -339,48 +340,35 @@ def test_stale_edit_goes_through_when_the_anchor_still_matches_uniquely(tmp_path
     assert "REPLACED" in text and "DIFFERENT TAIL" in text   # 别人的改动没被覆盖
 
 
-def test_stale_edit_is_still_blocked_when_the_anchor_is_ambiguous_or_gone(tmp_path: Path) -> None:
-    """放松只放这一类。命中 0 次或 ≥2 次，才是「依据真的过期了」。"""
+def test_edit_still_rejects_ambiguous_or_missing_anchor_on_unread_and_stale_files(tmp_path: Path) -> None:
+    """Without a read-before-edit gate, exact/unique matching still guards against missing or ambiguous edits."""
     registry = create_default_tool_registry(workspace_dir=tmp_path)
     root = _sandbox(tmp_path)
     rel = root.relative_to(tmp_path).as_posix()
     target = f"{rel}/amb.txt"
 
-    # ① 锚点在新内容里出现了两次 → 拦
-    (root / "amb.txt").write_text("A\nX\n", encoding="utf-8")
-    registry.invoke("read_file", {"path": target})
+    # ① Ambiguous anchor -> rejected with location count
     (root / "amb.txt").write_text("A\nX\nA\n", encoding="utf-8")
     out = str(registry.invoke("edit_file", {"path": target, "old_text": "A", "new_text": "B"}))
-    assert out.startswith("Error") and "changed since last read" in out
+    assert out.startswith("Error") and "matches 2 locations" in out
 
-    # ② 锚点没了 → 拦
-    (root / "amb.txt").write_text("A\n", encoding="utf-8")
-    registry.invoke("read_file", {"path": target})
+    # ② Missing anchor -> rejected with Text not found
     (root / "amb.txt").write_text("totally different\n", encoding="utf-8")
     out = str(registry.invoke("edit_file", {"path": target, "old_text": "A", "new_text": "B"}))
-    assert out.startswith("Error") and "changed since last read" in out
+    assert out.startswith("Error") and "Text not found" in out
 
 
-def test_stale_replace_all_is_never_relaxed(tmp_path: Path) -> None:
-    """replace_all 要替换的是「每一处」，而文件变了之后那个集合可能已经不同——不放。"""
+def test_stale_replace_all_succeeds_with_notice(tmp_path: Path) -> None:
+    """replace_all on an externally modified file succeeds and carries the stale notice."""
     registry = create_default_tool_registry(workspace_dir=tmp_path)
     root = _sandbox(tmp_path)
     rel = root.relative_to(tmp_path).as_posix()
     target = f"{rel}/ra.txt"
     (root / "ra.txt").write_text("k\n", encoding="utf-8")
     registry.invoke("read_file", {"path": target})
-    (root / "ra.txt").write_text("k\nnew line\n", encoding="utf-8")   # 唯一命中，但 replace_all
+    (root / "ra.txt").write_text("k\nnew line\nk\n", encoding="utf-8")
     out = str(registry.invoke("edit_file",
                               {"path": target, "old_text": "k", "new_text": "K", "replace_all": True}))
-    assert out.startswith("Error") and "changed since last read" in out
-
-
-def test_never_read_is_still_blocked_even_with_a_unique_anchor(tmp_path: Path) -> None:
-    """从没读过 = 对这个文件没有任何依据，没得救——唯一命中也不放。"""
-    registry = create_default_tool_registry(workspace_dir=tmp_path)
-    root = _sandbox(tmp_path)
-    rel = root.relative_to(tmp_path).as_posix()
-    (root / "fresh.txt").write_text("only once here\n", encoding="utf-8")
-    out = str(registry.invoke("edit_file", {"path": f"{rel}/fresh.txt",
-                                            "old_text": "only once here", "new_text": "X"}))
-    assert out.startswith("Error") and "has not been read" in out
+    assert out.startswith("Edited ") and "replace_all, 2 replacements" in out
+    assert "被改动过" in out
+    assert (root / "ra.txt").read_text(encoding="utf-8") == "K\nnew line\nK\n"

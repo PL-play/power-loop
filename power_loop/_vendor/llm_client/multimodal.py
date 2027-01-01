@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import base64
+import io
 import logging
 import mimetypes
 import os
 import stat
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -53,6 +55,42 @@ class PreparedAttachment:
     strategy: str = "text"
 
 
+AttachmentReader = Callable[[AttachmentRef], bytes | None]
+
+
+def _resolve_attachment_reader(explicit: AttachmentReader | None) -> AttachmentReader | None:
+    if explicit is not None:
+        return explicit
+    try:
+        from power_loop.runtime.env import get_runtime_env
+        from power_loop.runtime.file_backend import is_local_file_backend
+
+        env = get_runtime_env()
+        backend = env.file_backend
+        if backend is None or is_local_file_backend(backend):
+            return None
+
+        def _read_via_backend(ref: AttachmentRef) -> bytes | None:
+            target = backend.resolve_target(ref.path, env, "read")
+            st = backend.stat(target)
+            if st is None or not st.is_file:
+                raise OSError(f"attachment is not a regular file: {ref.filename}")
+            if st.size > MAX_ATTACHMENT_BYTES:
+                raise OSError(
+                    f"attachment exceeds {MAX_ATTACHMENT_BYTES} byte limit ({st.size} bytes): {ref.filename}"
+                )
+            data = backend.read_bytes(target, max_bytes=MAX_ATTACHMENT_BYTES + 1)
+            if len(data) > MAX_ATTACHMENT_BYTES:
+                raise OSError(
+                    f"attachment exceeds {MAX_ATTACHMENT_BYTES} byte limit ({len(data)} bytes): {ref.filename}"
+                )
+            return data
+
+        return _read_via_backend
+    except Exception:
+        return None
+
+
 #: 扩展名 → MIME 的**内置**兜底表。不能只靠 `mimetypes`：它读的是系统的 mime.types，
 #: 不同镜像装的不一样。典型故障：宿主 Python 认得 `.webp`，
 #: 生产容器里 `guess_type(".webp")` 返回 None → 落到 application/octet-stream →
@@ -78,7 +116,19 @@ def _guess_mime_type(path: Path) -> str:
 def create_attachment_ref(path: str | Path, *, ref: str = "") -> dict[str, Any]:
     """``ref`` 是可选的回取坐标，会跟着这张图走到蒸馏与降级文案里——**换到看不了图的模型
     之后**，那行文本就是模型唯一能据以把原图找回来的东西。"""
-    file_path = Path(path).expanduser().resolve()
+    raw_str = str(path).strip()
+    if raw_str.startswith(("@workspace/", "@home/")) or raw_str in ("@workspace", "@home"):
+        file_path = Path(raw_str)
+        path_str = raw_str
+    else:
+        from power_loop.runtime.env import get_runtime_env
+        from power_loop.runtime.file_backend import is_local_file_backend, lexical_canonicalize_path
+
+        if is_local_file_backend(get_runtime_env().file_backend):
+            file_path = Path(raw_str).expanduser().resolve()
+        else:
+            file_path = lexical_canonicalize_path(raw_str)
+        path_str = str(file_path)
     mime_type = _guess_mime_type(file_path)
     kind = "other"
     if mime_type.startswith("image/"):
@@ -86,7 +136,7 @@ def create_attachment_ref(path: str | Path, *, ref: str = "") -> dict[str, Any]:
     elif mime_type == "application/pdf":
         kind = "pdf"
     attachment = AttachmentRef(
-        path=str(file_path),
+        path=path_str,
         filename=file_path.name,
         mime_type=mime_type,
         kind=kind,
@@ -234,7 +284,93 @@ def _downscale_to_data_url(path: Path, mime_type: str, max_edge: int | None) -> 
         return _file_to_data_url(path, mime_type)
 
 
-def _render_image_attachment(ref: AttachmentRef, path: Path, capabilities: ModelCapabilities) -> PreparedAttachment:
+def _extract_pdf_text_from_bytes(raw_bytes: bytes) -> str:
+    if PdfReader is None or len(raw_bytes) > MAX_ATTACHMENT_BYTES:
+        return ""
+    try:
+        reader = PdfReader(io.BytesIO(raw_bytes))
+    except Exception:
+        return ""
+    pages: list[str] = []
+    total_chars = 0
+    try:
+        page_list = list(reader.pages)
+    except Exception:
+        return ""
+    for index, page in enumerate(page_list, start=1):
+        try:
+            text = (page.extract_text() or "").strip()
+        except Exception:
+            text = ""
+        if text:
+            block = f"[Page {index}]\n{text}"
+            pages.append(block)
+            total_chars += len(block) + 2
+            if total_chars >= MAX_PDF_TEXT_CHARS:
+                break
+    return "\n\n".join(pages)[:MAX_PDF_TEXT_CHARS]
+
+
+def _bytes_to_data_url(raw_bytes: bytes, filename: str, mime_type: str, max_edge: int | None) -> str:
+    if len(raw_bytes) > MAX_ATTACHMENT_BYTES:
+        raise OSError(
+            f"attachment exceeds {MAX_ATTACHMENT_BYTES} byte limit ({len(raw_bytes)} bytes): {filename}"
+        )
+    needs_transcode = mime_type.lower() not in _NATIVE_IMAGE_MIMES
+    if (not max_edge or max_edge <= 0) and not needs_transcode:
+        payload = base64.b64encode(raw_bytes).decode("ascii")
+        return f"data:{mime_type};base64,{payload}"
+    try:
+        from PIL import Image, ImageOps
+    except ImportError:
+        if needs_transcode:
+            raise OSError(
+                f"image format {mime_type} is not natively supported and Pillow is unavailable to transcode"
+            ) from None
+        payload = base64.b64encode(raw_bytes).decode("ascii")
+        return f"data:{mime_type};base64,{payload}"
+    try:
+        with Image.open(io.BytesIO(raw_bytes)) as opened:
+            try:
+                orientation = opened.getexif().get(274, 1)
+            except Exception:
+                orientation = 1
+            img = ImageOps.exif_transpose(opened)
+            within_edge = not max_edge or max_edge <= 0 or max(img.width, img.height) <= max_edge
+            if not needs_transcode and within_edge and orientation in (None, 1):
+                payload = base64.b64encode(raw_bytes).decode("ascii")
+                return f"data:{mime_type};base64,{payload}"
+            if max_edge and max_edge > 0 and max(img.width, img.height) > max_edge:
+                scale = max_edge / float(max(img.width, img.height))
+                img = img.resize((max(1, int(img.width * scale)), max(1, int(img.height * scale))))
+            has_alpha = img.mode in ("RGBA", "LA") or (img.mode == "P" and "transparency" in img.info)
+            if has_alpha:
+                rgba = img.convert("RGBA")
+                bg = Image.new("RGB", rgba.size, (255, 255, 255))
+                bg.paste(rgba, mask=rgba.getchannel("A"))
+                out_img = bg
+            else:
+                out_img = img.convert("RGB")
+            buf = io.BytesIO()
+            out_img.save(buf, format="JPEG", quality=85, optimize=True)
+        payload = base64.b64encode(buf.getvalue()).decode("ascii")
+        return f"data:image/jpeg;base64,{payload}"
+    except OSError:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        if needs_transcode:
+            raise OSError(f"cannot transcode non-native image {mime_type}: {exc}") from exc
+        payload = base64.b64encode(raw_bytes).decode("ascii")
+        return f"data:{mime_type};base64,{payload}"
+
+
+def _render_image_attachment(
+    ref: AttachmentRef,
+    path: Path,
+    capabilities: ModelCapabilities,
+    *,
+    attachment_reader: AttachmentReader | None = None,
+) -> PreparedAttachment:
     """图片 → 原生 image 块；模型没声明看图能力时 → **明确的**文本占位。
 
     为什么不抛：一次 render 同时渲染**历史**和本轮输入。一个定义换到看不了图的模型之后，
@@ -247,9 +383,16 @@ def _render_image_attachment(ref: AttachmentRef, path: Path, capabilities: Model
     调用方想要「发图给看不了图的模型就报错」，用 ``capabilities.require_image_input()`` 自查。
     """
     if capabilities.supports_image_input is True:
+        reader = _resolve_attachment_reader(attachment_reader)
         try:
-            url = _downscale_to_data_url(path, ref.mime_type, capabilities.max_image_edge)
-        except OSError as exc:
+            if reader is not None:
+                raw_bytes = reader(ref)
+                if raw_bytes is None:
+                    raise OSError(f"attachment not found: {ref.filename}")
+                url = _bytes_to_data_url(raw_bytes, ref.filename, ref.mime_type, capabilities.max_image_edge)
+            else:
+                url = _downscale_to_data_url(path, ref.mime_type, capabilities.max_image_edge)
+        except Exception as exc:
             # 文件读不到（路径解析错、被清理、权限）——**降级，不抛**。抛出去的代价与
             # 能力不匹配那一路完全一样：一次 render 同时渲染历史与本轮，一个读不到的
             # 附件会让每一次 send 都失败，重试耗尽后整个 run 终止。例如在容器环境中
@@ -291,7 +434,13 @@ def describe_attachment_ref(ref: AttachmentRef) -> str:
     return f"{ref.filename} · {ref.ref}" if ref.ref else ref.filename
 
 
-def _render_pdf_attachment(ref: AttachmentRef, path: Path, capabilities: ModelCapabilities) -> PreparedAttachment:
+def _render_pdf_attachment(
+    ref: AttachmentRef,
+    path: Path,
+    capabilities: ModelCapabilities,
+    *,
+    attachment_reader: AttachmentReader | None = None,
+) -> PreparedAttachment:
     """PDFs are always delivered as EXTRACTED TEXT.
 
     Native PDF transmission is not implemented by this library on any transport, so a
@@ -307,9 +456,23 @@ def _render_pdf_attachment(ref: AttachmentRef, path: Path, capabilities: ModelCa
     vague "[Attached PDF] no readable text" that invites an unfounded answer: it says plainly
     the model did NOT read it and why, and carries the host's recall coordinate.
     """
-    extracted_text = _extract_pdf_text(path)
+    reader = _resolve_attachment_reader(attachment_reader)
+    file_readable = True
+    if reader is not None:
+        try:
+            raw_bytes = reader(ref)
+        except Exception:
+            raw_bytes = None
+        if raw_bytes is None:
+            file_readable = False
+            extracted_text = ""
+        else:
+            extracted_text = _extract_pdf_text_from_bytes(raw_bytes)
+    else:
+        extracted_text = _extract_pdf_text(path)
+        file_readable = path.is_file()
     if not extracted_text:
-        if not path.is_file():
+        if not file_readable:
             why = "这个文件读不到"
         elif PdfReader is None:
             why = "运行环境没有 PDF 解析库，读不出文字"
@@ -336,7 +499,12 @@ def _render_pdf_attachment(ref: AttachmentRef, path: Path, capabilities: ModelCa
     )
 
 
-def prepare_attachment(ref_payload: dict[str, Any], capabilities: ModelCapabilities) -> PreparedAttachment:
+def prepare_attachment(
+    ref_payload: dict[str, Any],
+    capabilities: ModelCapabilities,
+    *,
+    attachment_reader: AttachmentReader | None = None,
+) -> PreparedAttachment:
     ref = AttachmentRef(
         path=str(ref_payload.get("path") or ""),
         filename=str(ref_payload.get("filename") or Path(str(ref_payload.get("path") or "attachment")).name),
@@ -347,9 +515,9 @@ def prepare_attachment(ref_payload: dict[str, Any], capabilities: ModelCapabilit
     path = Path(ref.path)
 
     if ref.kind == "image":
-        return _render_image_attachment(ref, path, capabilities)
+        return _render_image_attachment(ref, path, capabilities, attachment_reader=attachment_reader)
     if ref.kind == "pdf":
-        return _render_pdf_attachment(ref, path, capabilities)
+        return _render_pdf_attachment(ref, path, capabilities, attachment_reader=attachment_reader)
 
     # 认不出的类型：降级成**明说没读到**的占位，不抛。
     #
@@ -379,7 +547,13 @@ _RAW_IMAGE_PLACEHOLDER = (
 )
 
 
-def render_message_content(content: Any, role: str, capabilities: ModelCapabilities) -> Any:
+def render_message_content(
+    content: Any,
+    role: str,
+    capabilities: ModelCapabilities,
+    *,
+    attachment_reader: AttachmentReader | None = None,
+) -> Any:
     if not isinstance(content, list) or role != "user":
         return content
 
@@ -401,7 +575,11 @@ def render_message_content(content: Any, role: str, capabilities: ModelCapabilit
             continue
 
         if block_type == "attachment":
-            prepared = prepare_attachment(block.get("attachment") or {}, capabilities)
+            prepared = prepare_attachment(
+                block.get("attachment") or {},
+                capabilities,
+                attachment_reader=attachment_reader,
+            )
             debug_strategies.append(prepared.strategy)
             rendered.extend(prepared.rendered_parts)
             continue

@@ -8,13 +8,11 @@ from power_loop.runtime.pricing import Free
 
 DEFAULT_TOOL_DEFINITIONS: list[ToolDefinition] = [
     ToolDefinition(pricing=Free("local"),
-        usage_hint="create or overwrite a file. Both 'path' and 'content' are REQUIRED in one JSON object. Prefer edit_file or apply_patch for existing files.",
+        usage_hint="create or overwrite a UTF-8 text file with complete content ('path' and 'content' required).",
         name="write_file",
         description=(
             "Create a new UTF-8 text file or overwrite an existing one with the complete provided content. "
-            "Parent directories are created automatically. For safety, overwriting an existing file requires that you "
-            "have read it with read_file in this process and that it has not changed since that read; use edit_file "
-            "for smaller edits to existing files. Send the entire desired file content in one call, not chunks."
+            "Parent directories are created automatically. Set overwrite=false to refuse overwriting an existing file."
         ),
         input_schema={
             "type": "object",
@@ -23,7 +21,7 @@ DEFAULT_TOOL_DEFINITIONS: list[ToolDefinition] = [
                 "content": {"type": "string", "description": "Complete UTF-8 file content to write."},
                 "overwrite": {
                     "type": "boolean",
-                    "description": "Whether an existing file may be overwritten. Defaults to true, still requiring a prior read.",
+                    "description": "Whether an existing file may be overwritten. Defaults to true.",
                 },
             },
             "required": ["path", "content"],
@@ -31,13 +29,13 @@ DEFAULT_TOOL_DEFINITIONS: list[ToolDefinition] = [
         required_params=("path", "content"),
     ),
     ToolDefinition(pricing=Free("local"),
-        usage_hint='returns numbered lines ("  1|code"). Use offset/limit for large files. Pass a directory path to list contents. Always read before editing.',
+        usage_hint='returns numbered lines ("  1|code"). Use offset/limit for large files. Pass a directory path to list contents.',
         background_hint=False,
         name="read_file",
         description=(
-            "Read a UTF-8 text file with stable line numbers, or list a directory — instead of bash cat/head/sed -n/ls. "
-            "Read before editing or overwriting an existing file. Large files are paged by line range; use offset and "
-            "limit to continue. Binary-looking files are refused instead of decoded blindly."
+            "Read a UTF-8 text file with stable line numbers, or list a directory. "
+            "Large files are paged by line range using offset and limit. "
+            "Binary-looking files are refused."
         ),
         input_schema={
             "type": "object",
@@ -53,12 +51,12 @@ DEFAULT_TOOL_DEFINITIONS: list[ToolDefinition] = [
         async_capable=True,
     ),
     ToolDefinition(pricing=Free("local"),
-        usage_hint='str_replace (old_text -> new_text). old_text must be unique — include more context if ambiguous. Set replace_all=true to replace every occurrence. You MUST read_file before editing.',
+        usage_hint='str_replace (old_text -> new_text). old_text must be unique — include more context if ambiguous. Set replace_all=true to replace every occurrence.',
         name="edit_file",
         description=(
-            "Replace text in an existing UTF-8 file using an exact, unique old_text snippet. Read the file first, then "
-            "include enough surrounding context that old_text matches exactly once. If multiple identical occurrences "
-            "should all change, set replace_all=true. The tool preserves BOM and dominant line endings and returns a diff."
+            "Replace text in an existing UTF-8 file using an exact, unique old_text snippet. Include enough surrounding "
+            "context so old_text matches once, or set replace_all=true to replace every occurrence. "
+            "Preserves BOM and dominant line endings and returns a diff."
         ),
         input_schema={
             "type": "object",
@@ -76,13 +74,12 @@ DEFAULT_TOOL_DEFINITIONS: list[ToolDefinition] = [
         required_params=("path", "old_text", "new_text"),
     ),
     ToolDefinition(pricing=Free("local"),
-        usage_hint='apply a patch using @@ context lines for positioning and +/- for line changes. You MUST read_file before patching. Best for large edits.',
+        usage_hint='apply unified-diff hunks using @@ context lines and +/- line changes.',
         name="apply_patch",
         description=(
-            "Apply one or more unified-diff style hunks to an existing file. Read the file first. Prefer this for "
-            "multi-line or multi-hunk edits where exact search/replace would be awkward. Each hunk should include context "
+            "Apply one or more unified-diff style hunks to an existing file. Each hunk includes context "
             "lines beginning with a space, deleted lines beginning with '-', and added lines beginning with '+'. Ambiguous "
-            "or stale hunks are rejected rather than guessed."
+            "or non-matching hunks are rejected."
         ),
         input_schema={
             "type": "object",
@@ -98,14 +95,11 @@ DEFAULT_TOOL_DEFINITIONS: list[ToolDefinition] = [
         required_params=("path", "patch"),
     ),
     ToolDefinition(pricing=Free("local"),
-        usage_hint='persistent session — cwd and env vars survive across calls. Use restart=true to reset. Avoid dangerous commands (rm -rf /, sudo).',
+        usage_hint='persistent bash session — cwd and env vars survive across calls. Set restart=true to reset.',
         name="bash",
         description=(
-            "View file contents → read_file; find files → glob; search content → grep. Do not write these as "
-            "cat/head/sed -n/ls/find/grep commands — bash is for running programs: builds, tests, scripts and python "
-            "processing, package managers, git.\n"
-            "Runs in a persistent bash session rooted at the workspace. Output is truncated, timeouts restart the shell "
-            "to prevent leftover commands, and obviously dangerous privileged/device-level commands are blocked. Set "
+            "Run a shell command in a persistent bash session rooted at the workspace. Output is truncated, timeouts restart "
+            "the shell to prevent leftover commands, and obviously dangerous privileged/device-level commands are blocked. Set "
             "restart=true to reset the session."
         ),
         input_schema={
@@ -122,12 +116,12 @@ DEFAULT_TOOL_DEFINITIONS: list[ToolDefinition] = [
         required_params=("command",),
     ),
     ToolDefinition(pricing=Free("local"),
-        usage_hint="find files by pattern (e.g. '*.py', '**/*.ts'). Prefer over bash find.",
+        usage_hint="find files or directories by glob pattern (e.g. '*.py', '**/*.ts').",
         background_hint=False,
         name="glob",
         description=(
-            "Find files or directories by glob pattern, sorted by modification time newest first. Prefer glob over bash/find "
-            "when locating paths. A bare name like '*.py' searches recursively as '**/*.py'. Common bulky directories such "
+            "Find files or directories by glob pattern, sorted by modification time newest first. "
+            "A bare name like '*.py' searches recursively as '**/*.py'. Common bulky directories such "
             "as .git, node_modules, build, and dist are skipped. Hidden paths are skipped unless include_hidden=true or the "
             "pattern explicitly mentions a hidden segment."
         ),
@@ -146,14 +140,13 @@ DEFAULT_TOOL_DEFINITIONS: list[ToolDefinition] = [
         async_capable=True,
     ),
     ToolDefinition(pricing=Free("local"),
-        usage_hint='search file contents by regex. Prefer over bash grep/rg. Supports include filter.',
+        usage_hint='search UTF-8 file contents by regex or literal string, with optional include glob filter.',
         background_hint=False,
         name="grep",
         description=(
-            "Search UTF-8 text file contents by regex, returning file:line:content matches. Prefer grep over bash/rg/grep "
-            "commands for code search because it has workspace scoping, result caps, and binary/bulky directory filtering. "
-            "Use include for a glob filter such as '*.py' or 'src/**/*.ts'. Set literal=true when searching for exact text "
-            "rather than regex syntax."
+            "Search UTF-8 text file contents by regex, returning file:line:content matches with workspace scoping, "
+            "result caps, and binary/bulky directory filtering. "
+            "Use include for a glob filter such as '*.py' or 'src/**/*.ts', or set literal=true for plain-text matching."
         ),
         input_schema={
             "type": "object",
@@ -173,11 +166,11 @@ DEFAULT_TOOL_DEFINITIONS: list[ToolDefinition] = [
         async_capable=True,
     ),
     ToolDefinition(pricing=Free("local"),
-        usage_hint='load specialized knowledge before tackling unfamiliar domains.',
+        usage_hint="load a skill's full content by name.",
         background_hint=False,
         name="load_skill",
         context_policy=ToolContextPolicy(insend_fuse="preserve"),
-        description="Load specialized knowledge by name.",
+        description="Load the full content of a skill by name.",
         input_schema={
             "type": "object",
             "properties": {
@@ -190,16 +183,13 @@ DEFAULT_TOOL_DEFINITIONS: list[ToolDefinition] = [
         async_capable=True,
     ),
     ToolDefinition(pricing=Free("local"),
-        usage_hint='track multi-step tasks. Keep exactly one item in_progress at a time. Mark in_progress BEFORE starting, completed IMMEDIATELY when done.',
+        usage_hint='update the session task checklist (replaces the full list). At most one owner="self" item may be in_progress.',
         name="todo",
         description=(
-            "Update the current task list. Send the WHOLE list every time (it replaces the old one).\n"
-            "每一条有两个维度，别混：`status` 说**进展**（pending/in_progress/completed），"
-            "`owner` 说**谁在做**（self=你自己动手；background/subagent/workflow=派出去了）。\n"
-            "**同时只能有一件 owner=self 的 in_progress**——你自己一次只做一件事。但派出去的"
-            "不限：三件活分别在后台、子 agent、workflow 里跑，就是三条 in_progress，各带各的 owner。\n"
-            "owner 不是 self 时必须给 `ref`（task_id / run id / 子会话 id）：说不出派到哪的活"
-            "没法回来收，清单上会永远挂着。先真的派出去、拿到句柄，再把这一条标上。"
+            "Update the session's structured task checklist (replaces the full list, max 20 items). "
+            "Each item has status ('pending' | 'in_progress' | 'completed') and owner ('self' | 'background' | 'subagent' | 'workflow'). "
+            "At most one item with owner='self' may have status='in_progress'. "
+            "Delegated items (owner != 'self') require a non-empty ref (task_id / run_id / sub_session_id)."
         ),
         input_schema={
             "type": "object",
@@ -233,18 +223,9 @@ DEFAULT_TOOL_DEFINITIONS: list[ToolDefinition] = [
     ToolDefinition(pricing=Free("local"),
         name="note",
         description=(
-            "Manage persistent session/project memory notes: action=add, update, delete, or list "
-            "(survives context projection & compaction).\n"
-            "- Keyed upsert: pass optional `key` (e.g. project slug or topic like 'little-stove' or 'privacy') "
-            "on add/update to overwrite the same note in-place and avoid conflicting duplicate notes; "
-            "delete accepts `note_id` or `key`.\n"
-            "- Auto-expiry: pass `ttl_minutes` for temporary debugging hypotheses or short-lived reminders so they "
-            "expire automatically (`ttl_minutes=0` on update clears expiry).\n"
-            "- Scope boundary: store ONLY non-derivable decisions, user/parent constraints, verified external facts, "
-            "and project anchors (`slug`/`app_id`). NEVER copy code/API signatures readable from disk, and NEVER store "
-            "transient background `task_id` / workflow `run_id` or step progress (managed by todo & inflight).\n"
-            "- Ground-truth rule: current disk files and live state ALWAYS win over older notes — whenever a decision "
-            "or schema changes, or a note conflicts with current files, update or delete the note immediately."
+            "Manage durable per-session notes that survive context projection & compaction (action: 'add' | 'update' | 'delete' | 'list'). "
+            "Supports optional semantic key for in-place upsert/lookup, pinned notes (protected from eviction/budget elision), "
+            "and optional ttl_minutes expiry (pass 0 on update to clear expiry)."
         ),
         input_schema={
             "type": "object",
@@ -282,13 +263,11 @@ DEFAULT_TOOL_DEFINITIONS: list[ToolDefinition] = [
     ToolDefinition(pricing=Free("local"),
         name="schedule_wakeup",
         description=(
-            "Manage durable wake-up timers: action=schedule, list, or cancel (inferred from args if omitted). "
-            "action=schedule arms a wake-up returning your note after delay_seconds; every_seconds repeats until cancelled. "
+            "Schedule, list, or cancel durable future wake-up timers for this session (action: 'schedule' | 'list' | 'cancel'; inferred from args if omitted). "
+            "action=schedule arms a wake-up returning note after delay_seconds; every_seconds repeats until cancelled. "
             "On sub-agents, after_delivery=false (default) suspends task delivery until the timer fires; "
-            "after_delivery=true arms a post-delivery follow-up check that does NOT block returning your current result "
-            "and survives delivery (silent pass_turn when woken settles quietly without waking parent). "
+            "after_delivery=true arms a post-delivery timer that does not block current task delivery. "
             "action=list shows active wake-ups; action=cancel disarms timer_id. "
-            "Do not poll workflows, sub-agents, background tasks, or cards — they wake you automatically. "
             "Available to main and sub-agent sessions (not workflow leaves)."
         ),
         input_schema={
@@ -314,19 +293,16 @@ DEFAULT_TOOL_DEFINITIONS: list[ToolDefinition] = [
     ),
     ToolDefinition(pricing=Free("local"),
         name="current_time",
-        description="Current local date and time (with weekday). Use before scheduling wake-ups or reasoning about deadlines.",
+        description="Return the current local date, time, weekday, and UTC timestamp.",
         input_schema={"type": "object", "properties": {}},
     ),
     ToolDefinition(pricing=Free("local"),
         background_hint=False,
         name="recall_compacted",
         description=(
-            "Retrieve older messages that context compaction summarized out of your active "
-            "window. They were folded into a compact_note and marked compacted_out — they "
-            "still exist, just aren't shown each turn. Use this ONLY when the compact_note "
-            "lacks a specific detail you need (an exact value, path, decision, error). Filter "
-            "by query (case-insensitive substring over message content) and/or a from_seq/to_seq "
-            "range; limit caps how many are returned (most recent first)."
+            "Retrieve original messages that context compaction folded out ('compacted_out') in this session. "
+            "Read-only; filter by case-insensitive substring query and/or from_seq/to_seq range; "
+            "limit caps how many are returned (most recent first)."
         ),
         input_schema={
             "type": "object",
@@ -378,10 +354,8 @@ DEFAULT_TOOL_DEFINITIONS: list[ToolDefinition] = [
     ToolDefinition(pricing=Free("composite"),
         name="view_image",
         description=(
-            "Put ONE image file from the workspace in front of you so you can look at it yourself "
-            "(png / jpg / webp / gif / bmp). It arrives with your next round — then answer from what "
-            "you actually see. If the current model cannot see images, the tool says so instead of "
-            "pretending; do not describe a picture you were not shown."
+            "Attach one workspace image file (png / jpg / webp / gif / bmp) to the next model turn for visual inspection. "
+            "Returns an error if the current model does not support image input."
         ),
         input_schema={
             "type": "object",
@@ -394,24 +368,12 @@ DEFAULT_TOOL_DEFINITIONS: list[ToolDefinition] = [
         required_params=("path",),
     ),
     ToolDefinition(pricing=Free("composite"),
-        usage_hint='action=tool submits an eligible registered target asynchronously; action=check inspects status/output by task_id or lists all tasks.',
+        usage_hint='action=run/tool submits a background task asynchronously; action=check/list/wait/cancel manages tasks.',
         name="background_run",
         description=(
-            "Manage independent background tasks with one action: run, tool, check, list, wait or cancel. action=run "
-            "starts a shell command in a private non-interactive background worker and returns its "
-            "task_id immediately. action=tool runs one async-capable TOOL in the background "
-            "(tool=<name>, args={…}) and returns a task_id at once — use it for long, "
-            "side-effect-free calls (image generation, web fetches) whose result you do not "
-            "need immediately. Runtime capacity limits execution; accepted tasks wait for an available slot. No check is needed "
-            "to release a slot. **Results are delivered to you automatically on completion "
-            "(in the background updates block or a wake message) — do not poll for them.** "
-            "While a task runs, do other work, or pass_turn if there is nothing else to do. "
-            "action=check is a fallback: call it only when a wake message explicitly asks you to, "
-            "or when you suspect a task is stuck — checking early just returns \"running\". It reports "
-            "status/output by task_id; action=list lists all your tasks. action=wait blocks until the "
-            "given task_ids (or all your running tasks) finish and returns their results — use it when "
-            "you cannot be woken later (e.g. inside a workflow node) or when your next step needs those "
-            "results; a new message cuts the wait short."
+            "Run a shell command or async-capable tool in an isolated background session whose result is delivered automatically on completion. "
+            "Actions: 'run' (shell command), 'tool' (named async-capable tool + args), 'check' (status/output by task_id), "
+            "'list' (all tasks), 'wait' (block until task_ids or all running tasks finish, bounded by timeout_s), 'cancel' (stop task_id)."
         ),
         input_schema={
             "type": "object",

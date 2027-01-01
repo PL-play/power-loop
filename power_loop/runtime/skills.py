@@ -26,6 +26,11 @@ from typing import Any
 
 from power_loop.contracts.tools import ToolDefinition
 from power_loop.runtime.env import get_runtime_env
+from power_loop.runtime.file_backend import (
+    ResolvedFileTarget,
+    is_local_file_backend,
+    lexical_canonicalize_path,
+)
 from power_loop.runtime.pricing import Free
 
 _yaml = import_module("yaml") if find_spec("yaml") else None
@@ -49,13 +54,17 @@ LOAD_SKILL_DEFINITION = ToolDefinition(pricing=Free("local"),
 
 def _resolve_skills_dir(explicit: str | Path | None) -> Path:
     """Resolve the skills directory from config or POWER_LOOP_SKILLS_DIR."""
+    runtime_env = get_runtime_env()
+    remote = None if is_local_file_backend(runtime_env.file_backend) else runtime_env.file_backend
     if explicit is not None:
+        if remote is not None:
+            return lexical_canonicalize_path(explicit)
         path = Path(explicit).expanduser()
         path = path.resolve()
         if path.exists() and path.is_dir():
             return path
         raise FileNotFoundError(f"Skills directory does not exist: {path}")
-    return get_runtime_env().require_skills_dir()
+    return runtime_env.require_skills_dir()
 
 
 class SkillLoader:
@@ -70,7 +79,14 @@ class SkillLoader:
     """
 
     def __init__(self, skills_dir: str | Path | None = None):
-        self.skills_dir: Path = _resolve_skills_dir(skills_dir).resolve()
+        runtime_env = get_runtime_env()
+        self._remote_backend = (
+            None if is_local_file_backend(runtime_env.file_backend) else runtime_env.file_backend
+        )
+        raw_dir = _resolve_skills_dir(skills_dir)
+        self.skills_dir: Path = (
+            lexical_canonicalize_path(raw_dir) if self._remote_backend is not None else raw_dir.resolve()
+        )
         self.skills: dict[str, dict[str, Any]] = {}
         self._load_all()
 
@@ -82,6 +98,41 @@ class SkillLoader:
     # ── Internal ────────────────────────────────────────────────────────
 
     def _load_all(self) -> None:
+        if self._remote_backend is not None:
+            backend = self._remote_backend
+            root_target = ResolvedFileTarget(
+                root_kind="skills", root_path=str(self.skills_dir), rel_path=""
+            )
+            try:
+                entries = backend.readdir(root_target)
+            except Exception as exc:
+                logger.warning("unable to list remote skills dir %s: %s", self.skills_dir, exc)
+                return
+            for entry in sorted(entries, key=lambda e: e.name):
+                if not entry.is_dir or entry.is_symlink or entry.name.startswith("."):
+                    continue
+                rel = f"{entry.name}/SKILL.md"
+                skill_target = ResolvedFileTarget(
+                    root_kind="skills", root_path=str(self.skills_dir), rel_path=rel
+                )
+                try:
+                    st = backend.lstat(skill_target)
+                    if st is None or not st.is_file or st.is_symlink:
+                        continue
+                    max_skill_bytes = 2 * 1024 * 1024
+                    data = backend.read_bytes(skill_target, max_bytes=max_skill_bytes + 1)
+                    if len(data) > max_skill_bytes:
+                        logger.warning("skipping oversized remote skill %s (>%d bytes)", rel, max_skill_bytes)
+                        continue
+                    text = data.decode("utf-8", errors="replace")
+                except Exception as exc:
+                    logger.warning("skipping unreadable remote skill %s: %s", rel, exc)
+                    continue
+                meta, body = self._parse_frontmatter(text)
+                logical_path = str(self.skills_dir / entry.name / "SKILL.md")
+                self.skills[entry.name] = {"meta": meta, "body": body, "path": logical_path}
+            return
+
         if not self.skills_dir.exists():
             return
         for f in sorted(self.skills_dir.glob("*/SKILL.md")):
@@ -155,7 +206,11 @@ class SkillLoader:
         if not skill:
             available = ", ".join(sorted(self.skills))
             return f"Error: Unknown skill '{name}'. Available: {available}"
-        skill_path = Path(skill["path"]).resolve()
+        skill_path = (
+            lexical_canonicalize_path(skill["path"])
+            if self._remote_backend is not None
+            else Path(skill["path"]).resolve()
+        )
         skill_root = skill_path.parent
         runtime_env = get_runtime_env()
         workspace = runtime_env.workspace_dir or "(not configured)"
@@ -199,6 +254,8 @@ class SkillLoader:
         from power_loop.tools.default_tools import _session_allowed_skills
 
         clean_name = (name or "").strip()
+        if "\x00" in clean_name:
+            return f"Error: Unknown skill '{clean_name}'."
         allowed_skills = _session_allowed_skills(get_tool_runtime_context())
         if allowed_skills is not None and clean_name not in allowed_skills:
             return f"Error: Skill '{clean_name}' is not allowed in this session."
@@ -211,6 +268,9 @@ _default_loaders: dict[Path, SkillLoader] = {}
 
 def get_default_loader() -> SkillLoader:
     """Return a cached :class:`SkillLoader` for the current runtime env."""
+    runtime_env = get_runtime_env()
+    if not is_local_file_backend(runtime_env.file_backend):
+        return SkillLoader(runtime_env.require_skills_dir())
     skills_dir = _resolve_skills_dir(None)
     loader = _default_loaders.get(skills_dir)
     if loader is None:

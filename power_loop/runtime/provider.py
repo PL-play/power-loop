@@ -66,6 +66,7 @@ class LLMProviderConfig:
     response_extraction: dict[str, Any] = field(default_factory=dict)
     reason: bool | None = None
     reasoning_effort: str | None = None
+    attachment_reader: Any | None = None
 
     def __post_init__(self) -> None:
         # Fail fast at config build time, not on the first complete() call.
@@ -175,6 +176,7 @@ class LLMProviderConfig:
             response_extraction=dict(self.response_extraction),
             reason=self.reason,
             reasoning_effort=self.reasoning_effort,
+            attachment_reader=self.attachment_reader,
         )
 
     def to_anthropic(self) -> AnthropicChatConfig:
@@ -191,6 +193,7 @@ class LLMProviderConfig:
             response_extraction=dict(self.response_extraction),
             reason=self.reason,
             reasoning_effort=self.reasoning_effort,
+            attachment_reader=self.attachment_reader,
         )
 
 

@@ -142,6 +142,7 @@ class AnthropicMessagesLLMService(LLMService):
                 msg["content"] = render_message_content(
                     msg.get("content"), role=role,
                     capabilities=self._capabilities.for_model(request.model),
+                    attachment_reader=self._cfg.attachment_reader,
                 )
             if role == "system":
                 content = self._text_from_content(msg.get("content"))

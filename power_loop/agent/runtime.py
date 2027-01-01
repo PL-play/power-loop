@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import uuid
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Protocol
 
@@ -34,6 +35,9 @@ class ExecutionEnvironment:
     # When False, ``llm`` is shared across turns/sessions (e.g. StatefulAgentLoop.open)
     # and must not be closed by per-turn ``env.aclose()``.
     owns_llm: bool = True
+    # Optional pre-finalization hook invoked strictly BEFORE ``inputs.final()`` commits
+    # the turn (and before ``aclose()``). Used for durable workspace flush / dehydrate.
+    on_before_final: Callable[[], Awaitable[None]] | None = None
 
     async def aclose(self):
         if self.llm is not None and self.owns_llm:

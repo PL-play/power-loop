@@ -113,7 +113,7 @@ class LLMRequest:
         system_prompt = f"{self.system_prompt}\n\n{note}" if self.system_prompt else note
         return dataclasses.replace(self, response_format=None, system_prompt=system_prompt)
 
-    def to_messages(self, capabilities: Any = None) -> list[dict[str, Any]]:
+    def to_messages(self, capabilities: Any = None, *, attachment_reader: Any | None = None) -> list[dict[str, Any]]:
         """
         Normalize messages for OpenAI-compatible APIs.
 
@@ -145,6 +145,7 @@ class LLMRequest:
                     msg.get("content"),
                     role=str(msg.get("role") or "user"),
                     capabilities=caps,
+                    attachment_reader=attachment_reader,
                 )
             calls = msg.get("tool_calls")
             if isinstance(calls, list) and any(
@@ -552,6 +553,8 @@ class OpenAICompatibleChatConfig:
     reason: bool | None = None
     # Optional default thinking depth tier (none / minimal / low / medium / high / xhigh).
     reasoning_effort: str | None = None
+    # Optional custom attachment byte reader for diskless/remote FileBackend hosts.
+    attachment_reader: Any | None = None
 
     @property
     def is_ready(self) -> bool:
@@ -576,6 +579,8 @@ class AnthropicChatConfig:
     reason: bool | None = None
     # Optional default thinking depth tier (none / minimal / low / medium / high / xhigh).
     reasoning_effort: str | None = None
+    # Optional custom attachment byte reader for diskless/remote FileBackend hosts.
+    attachment_reader: Any | None = None
 
     @property
     def is_ready(self) -> bool:

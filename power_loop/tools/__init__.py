@@ -32,6 +32,7 @@ def create_default_tool_registry(
     home_dir: str | Path | None = None,
     skills_dir: str | Path | None = None,
     shell_backend: Any | None = None,
+    file_backend: Any | None = None,
     blackboard: Any | None = None,
     blackboard_id: str | None = None,
     bind: bool = True,
@@ -85,13 +86,15 @@ def create_default_tool_registry(
         workspace_dir=workspace_dir,
         home_dir=home_dir,
         skills_dir=skills_dir,
+        file_backend=file_backend,
     )
-    # Bind an explicit ShellBackend/Blackboard if the caller passed one; otherwise the
+    # Bind an explicit ShellBackend/FileBackend/Blackboard if the caller passed one; otherwise the
     # bound handlers inherit whatever the outer runtime_env_context injects (H5.1).
-    if shell_backend is not None or blackboard is not None or blackboard_id is not None:
+    if shell_backend is not None or file_backend is not None or blackboard is not None or blackboard_id is not None:
         runtime_env = replace(
             runtime_env,
             shell_backend=shell_backend if shell_backend is not None else runtime_env.shell_backend,
+            file_backend=file_backend if file_backend is not None else runtime_env.file_backend,
             blackboard=blackboard if blackboard is not None else runtime_env.blackboard,
             blackboard_id=blackboard_id if blackboard_id is not None else runtime_env.blackboard_id,
         )
@@ -122,6 +125,7 @@ def _bind_handler(handler: Any, runtime_env: RuntimeEnv) -> Any:
             home_dir=runtime_env.home_dir or outer.home_dir,
             skills_dir=runtime_env.skills_dir or outer.skills_dir,
             shell_backend=runtime_env.shell_backend or outer.shell_backend,
+            file_backend=runtime_env.file_backend or outer.file_backend,
             blackboard=runtime_env.blackboard or outer.blackboard,
             blackboard_id=runtime_env.blackboard_id or outer.blackboard_id,
             process_control=runtime_env.process_control or outer.process_control,

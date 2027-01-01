@@ -731,7 +731,9 @@ class OpenAICompatibleChatLLMService(LLMService):
             return None
 
         rendered_messages = current_request.to_messages(
-            self._capabilities.for_model(current_request.model))
+            self._capabilities.for_model(current_request.model),
+            attachment_reader=self._cfg.attachment_reader,
+        )
         self._emit_debug_payload(method="stream", messages=rendered_messages, kwargs=stream_kwargs)
 
         while True:
@@ -931,7 +933,9 @@ class OpenAICompatibleChatLLMService(LLMService):
                 )
                 current_request = self._build_resume_request(request, aggregated_text)
                 rendered_messages = current_request.to_messages(
-                    self._capabilities.for_model(current_request.model))
+                    self._capabilities.for_model(current_request.model),
+                    attachment_reader=self._cfg.attachment_reader,
+                )
                 self._emit_debug_payload(method="stream-resume", messages=rendered_messages, kwargs=stream_kwargs)
                 # Reset the tool-call accumulators before re-opening the stream: a tool
                 # call only partially streamed on the interrupted attempt has truncated
