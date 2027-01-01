@@ -83,6 +83,7 @@ _ROUTE_RUNTIME_FLAGS = frozenset({
     "last_outbound_msg_id",
     "last_inbound_parent_msg_seq",
     "rewake_quota",
+    "sync_wait",
 })
 _REWAKE_TRACKING_KEYS = (
     "last_outbound_msg_seq",
@@ -180,6 +181,81 @@ def _canonical_base_route(raw_route_json: str | None) -> str | None:
 def now_ms() -> int:
     import time
     return int(time.time() * 1000)
+
+
+def _is_qrow_terminal(q_row: Mapping[str, Any] | None, *, exec_state: str, send_index: int) -> bool:
+    """True when a follow_up_queue row has reached terminal state (Schema 18 Python fast-path aware).
+
+    In Python Session-Core, normal ``completed`` rounds leave ``status='delivered', terminal_status=NULL``
+    and derive completion from ``delivered_send_index <= sessions.send_index`` once no longer running that send.
+    """
+    if q_row is None:
+        return False
+    if q_row["terminal_status"] is not None:
+        return True
+    if str(q_row["status"] or "") == "delivered":
+        dsi = q_row.get("delivered_send_index")
+        if dsi is not None:
+            dsi_i = int(dsi)
+            if dsi_i <= send_index and not (exec_state == "running" and dsi_i == send_index):
+                return True
+    return False
+
+
+def _is_qrow_active(q_row: Mapping[str, Any] | None, *, exec_state: str, send_index: int) -> bool:
+    """True when a follow_up_queue row is actively waking, running, or waiting_continuation."""
+    if q_row is None or q_row["terminal_status"] is not None:
+        return False
+    st = str(q_row["status"] or "")
+    if st == "waiting_continuation":
+        return True
+    if st == "pending":
+        return int(q_row["wake"]) == 1
+    if st == "delivered":
+        dsi = q_row.get("delivered_send_index")
+        return exec_state == "running" and dsi is not None and int(dsi) == send_index
+    return False
+
+
+def _parse_sync_wait_route(raw: Any) -> dict[str, Any] | None:
+    if not isinstance(raw, Mapping):
+        return None
+    mid = raw.get("message_id")
+    epoch = raw.get("parent_owner_epoch")
+    cseq = raw.get("parent_cancel_seq")
+    if (
+        not isinstance(mid, str)
+        or not mid.strip()
+        or isinstance(epoch, bool)
+        or not isinstance(epoch, int)
+        or isinstance(cseq, bool)
+        or not isinstance(cseq, int)
+    ):
+        return None
+    return {
+        "message_id": mid,
+        "parent_owner_epoch": int(epoch),
+        "parent_cancel_seq": int(cseq),
+    }
+
+
+@dataclass(frozen=True)
+class AttachSyncWaitResult:
+    already_settled: bool
+    input_ref: InputRef | None
+    latest_result: Result | None
+    parent_has_unconsumed_result: bool
+    state: str
+    lifecycle: str
+    send_index: int
+
+
+@dataclass(frozen=True)
+class PromoteSyncWaitResult:
+    promoted: bool
+    settled_result: Result | None
+    state: str
+    send_index: int
 
 
 @dataclass(frozen=True)
@@ -809,6 +885,8 @@ class RuntimeInputStore:
         owner_epoch: int | None = None,
         extra_subscriptions: Sequence[Mapping[str, Any]] | None = None,
         default_subscriptions: Sequence[Mapping[str, Any]] | None = None,
+        sync_wait: Mapping[str, Any] | None = None,
+        max_active_children: int | None = None,
         _effective_subscriptions_out: list[dict[str, Any]] | None = None,
     ):
         """Atomically create the deterministic child and accept its original start input."""
@@ -832,6 +910,15 @@ class RuntimeInputStore:
             {"target": parent, "input_ref": start, "result_kind": result_kind},
             session_id,
         )
+        if sync_wait is not None:
+            parsed_sw = _parse_sync_wait_route({
+                "message_id": start.message_id,
+                "parent_owner_epoch": sync_wait.get("parent_owner_epoch"),
+                "parent_cancel_seq": sync_wait.get("parent_cancel_seq"),
+            })
+            if parsed_sw is None:
+                raise RuntimeRequestError("invalid_options", "invalid sync_wait payload")
+            route = {**route, "sync_wait": parsed_sw}
         identity = sha256_canonical([
             parent.store_id, parent.session_id, call_ref.to_dict(), tool_call_id,
             descriptor, start,
@@ -877,6 +964,30 @@ class RuntimeInputStore:
                                 f"child depth exceeds max {self.store.max_spawn_depth}",
                             )
                         self._validate_agent_child_depth(parent_session, descriptor)
+                        if max_active_children is not None and max_active_children >= 1 and descriptor.kind == "agent":
+                            active_child_rows = await tx.fetchall(
+                                f"SELECT c.descriptor_json FROM {self.s} c "
+                                "WHERE c.parent_session_id=? AND c.session_kind='agent' AND c.lifecycle='open' AND ("
+                                "c.execution_state IN ('queued','running') OR c.wake_pending_count > 0 OR EXISTS ("
+                                f"SELECT 1 FROM {self.q} q WHERE q.session_id=c.session_id "
+                                "AND q.status='waiting_continuation' AND q.terminal_status IS NULL"
+                                "))",
+                                (parent.session_id,),
+                            )
+                            active_pure = 0
+                            for acr in active_child_rows:
+                                try:
+                                    ac_cfg = json.loads(acr["descriptor_json"]).get("config") or {}
+                                except Exception:
+                                    ac_cfg = {}
+                                if not isinstance(ac_cfg, dict) or "workflow_node" not in ac_cfg:
+                                    active_pure += 1
+                            if active_pure >= max_active_children:
+                                raise RuntimeRequestError(
+                                    "capacity_exceeded",
+                                    f"active subagent limit reached ({active_pure}/{max_active_children}); "
+                                    "wait for running children or kill unused ones",
+                                )
                         # Design 277 §3.1: atomic pre-birth inheritance on pure-agent trees (+0 SQL).
                         effective_descriptor = descriptor
                         effective_subs: list[dict[str, Any]] = []
@@ -951,7 +1062,9 @@ class RuntimeInputStore:
                         if _effective_subscriptions_out is not None and effective_subs:
                             _effective_subscriptions_out.extend(effective_subs)
                         await self._mark_session_has_async_waits_tx(
-                            tx, parent_session, mark_children=True,
+                            tx, parent_session,
+                            mark_async_waits=(sync_wait is None),
+                            mark_children=True,
                         )
                         await tx.execute(
                             f"INSERT INTO {self.q} ("
@@ -1375,6 +1488,7 @@ class RuntimeInputStore:
         tx,
         session_row,
         *,
+        mark_async_waits: bool = True,
         mark_timers: bool = False,
         mark_children: bool = False,
         timer_armed_send_index: int | None = None,
@@ -1394,7 +1508,7 @@ class RuntimeInputStore:
         if not isinstance(p_route, dict):
             return
         changed = False
-        if not p_route.get("has_async_waits"):
+        if mark_async_waits and not p_route.get("has_async_waits"):
             p_route["has_async_waits"] = True
             changed = True
         if mark_timers and not p_route.get("has_timers"):
@@ -1784,11 +1898,54 @@ class RuntimeInputStore:
         wake_int = 1 if wake else 0
         return ref, digest, content, meta, content_bytes, wake_int, reply_to_sid, reply_rk
 
+    async def _merge_sync_wait_into_route_tx(
+        self,
+        tx,
+        session_id: str,
+        raw_route: str | None,
+        sync_wait_patch: Mapping[str, Any],
+        reply_route: Mapping[str, Any] | None,
+        fallback_ref: InputRef,
+        *,
+        exec_state: str,
+        send_index: int,
+    ) -> tuple[dict[str, Any], str]:
+        parsed_sw = _parse_sync_wait_route(sync_wait_patch)
+        if parsed_sw is None:
+            raise RuntimeRequestError("invalid_options", "invalid sync_wait_patch payload")
+        existing = _parse_route_dict(raw_route)
+        route: dict[str, Any] = dict(existing) if existing is not None else {}
+        if reply_route is not None:
+            if not route.get("target") and reply_route.get("target") is not None:
+                route["target"] = plain(reply_route["target"])
+            if not route.get("result_kind") and reply_route.get("result_kind") is not None:
+                route["result_kind"] = reply_route["result_kind"]
+            if not route.get("input_ref"):
+                route["input_ref"] = plain(fallback_ref)
+
+        cur_sw = _parse_sync_wait_route(route.get("sync_wait"))
+        if cur_sw is not None and cur_sw["message_id"] != parsed_sw["message_id"]:
+            q_row = await tx.fetchone(
+                f"SELECT status, wake, terminal_status, delivered_send_index FROM {self.q} "
+                "WHERE session_id=? AND item_id=?",
+                (session_id, cur_sw["message_id"]),
+            )
+            if _is_qrow_active(q_row, exec_state=exec_state, send_index=send_index):
+                raise RuntimeRequestError(
+                    "request_conflict",
+                    f"session {session_id} already has an active synchronous waiter "
+                    f"(message_id={cur_sw['message_id']}); wait for it to finish or send with background=True",
+                )
+
+        route["sync_wait"] = parsed_sw
+        return route, canonical(route)
+
     @overload
     async def accept(
         self, target, body, *, message_id, actor, priority="normal", deadline_ms=None,
         kind="user", result_kind=None, wake: bool = True, reply_route: dict | None = None,
         public: bool = True, max_rounds: int | None = None, meta: Mapping[str, Any] | None = None,
+        sync_wait_patch: Mapping[str, Any] | None = None,
         _with_activation: Literal[False] = False,
     ) -> Receipt: ...
 
@@ -1797,6 +1954,7 @@ class RuntimeInputStore:
         self, target, body, *, message_id, actor, priority="normal", deadline_ms=None,
         kind="user", result_kind=None, wake: bool = True, reply_route: dict | None = None,
         public: bool = True, max_rounds: int | None = None, meta: Mapping[str, Any] | None = None,
+        sync_wait_patch: Mapping[str, Any] | None = None,
         _with_activation: Literal[True],
     ) -> tuple[Receipt, bool]: ...
 
@@ -1804,6 +1962,7 @@ class RuntimeInputStore:
         self, target, body, *, message_id, actor, priority="normal", deadline_ms=None,
         kind="user", result_kind=None, wake: bool = True, reply_route: dict | None = None,
         public: bool = True, max_rounds: int | None = None, meta: Mapping[str, Any] | None = None,
+        sync_wait_patch: Mapping[str, Any] | None = None,
         _with_activation: bool = False,
     ) -> Receipt | tuple[Receipt, bool]:
         """Accept an input into ``follow_up_queue`` (2 control SQL on the fast path).
@@ -1819,6 +1978,15 @@ class RuntimeInputStore:
                 result_kind=result_kind, max_rounds=max_rounds, extra_meta=meta,
             )
         )
+        if sync_wait_patch is not None:
+            receipt, need_wake = await self._accept_with_sync_wait(
+                target, ref, digest, content, meta_json, content_bytes,
+                actor=actor, priority=priority, deadline_ms=deadline_ms,
+                kind=kind, result_kind=result_kind, wake_int=wake_int,
+                reply_to_sid=reply_to_sid, reply_rk=reply_rk, reply_route=reply_route,
+                public=public, sync_wait_patch=sync_wait_patch,
+            )
+            return (receipt, need_wake) if _with_activation else receipt
         now_sql = self._now_sql()
         pt, pi = self._p_text(), self._p_int()
         limit = self.inbox_item_limit if public else self.hard_pending_limit
@@ -2085,10 +2253,124 @@ class RuntimeInputStore:
             return Receipt(ref, target, ref.message_id, True, "accepted", None, "not_needed"), need_wake
         raise CapacityError()
 
+    async def _accept_with_sync_wait(
+        self, target, ref, digest, content, meta_json, content_bytes, *,
+        actor, priority, deadline_ms, kind, result_kind, wake_int,
+        reply_to_sid, reply_rk, reply_route, public: bool, sync_wait_patch: Mapping[str, Any],
+    ) -> tuple[Receipt, bool]:
+        if wake_int == 0:
+            raise RuntimeRequestError("invalid_options", "sync_wait_patch requires wake=True")
+        now_sql = self._now_sql()
+        limit = self.inbox_item_limit if public else self.hard_pending_limit
+        try:
+            async with self.db.transaction() as tx:
+                try:
+                    locked = await self.db.dialect.lock_state(tx, self.s, target.session_id)
+                except ValueError:
+                    raise RuntimeRequestError("not_found") from None
+                await self._authorize_known(tx, target, actor, locked)
+                if public and reply_to_sid is not None:
+                    await self._validate_public_reply_route(
+                        tx, target, reply_to_sid, actor, target_row=locked,
+                    )
+                ex = await tx.fetchone(
+                    f"SELECT request_hash,status,terminal_status,result_send_index,"
+                    f"delivered_send_index,error_detail "
+                    f"FROM {self.q} WHERE session_id=? AND item_id=?",
+                    (target.session_id, ref.message_id),
+                )
+                if ex is not None:
+                    if ex["request_hash"] != digest:
+                        raise RuntimeRequestError("request_conflict")
+                    return self._receipt(ref, dict(ex)), False
+                if locked["lifecycle"] != "open":
+                    if locked["lifecycle"] == "suspended":
+                        raise RuntimeRequestError("session_suspended")
+                    if (
+                        locked["lifecycle"] == "closed"
+                        and wake_int == 1
+                        and locked["session_kind"] == "agent"
+                        and actor.session_id is not None
+                        and actor.session_id == locked["parent_session_id"]
+                        and _parse_rewake_quota(locked["result_route_json"]) >= 1
+                    ):
+                        # Release current tx and let deep-first reopen helper handle child->parent lock.
+                        need_reopen = True
+                    else:
+                        raise RuntimeRequestError("session_closed")
+                else:
+                    need_reopen = False
+                if not need_reopen:
+                    db_now = await self._db_now(tx)
+                    if deadline_ms is not None and deadline_ms <= db_now:
+                        raise RuntimeRequestError("deadline_expired")
+                    if (
+                        int(locked["pending_count"]) >= limit
+                        or int(locked["pending_bytes"]) + content_bytes > self.inbox_byte_limit
+                    ):
+                        raise CapacityError()
+                    _, merged_route_json = await self._merge_sync_wait_into_route_tx(
+                        tx,
+                        target.session_id,
+                        locked["result_route_json"],
+                        sync_wait_patch,
+                        reply_route,
+                        ref,
+                        exec_state=str(locked["execution_state"]),
+                        send_index=int(locked["send_index"]),
+                    )
+                    new_ver = int(locked["inbox_version"]) + 1
+                    need_wake = wake_int == 1 and str(locked["execution_state"]) == "idle"
+                    await tx.execute(
+                        f"UPDATE {self.s} SET "
+                        "inbox_version=inbox_version+1,"
+                        "wake_inbox_seq=wake_inbox_seq+?,"
+                        "cancel_by=CASE WHEN execution_state='idle' AND ?=1 THEN NULL ELSE cancel_by END,"
+                        "wake_pending_count=wake_pending_count+?,"
+                        "pending_count=pending_count+1,"
+                        "pending_bytes=pending_bytes+?,"
+                        "execution_state=CASE WHEN execution_state='idle' AND ?=1 THEN 'queued' ELSE execution_state END,"
+                        "result_route_json=?,"
+                        f"updated_at={now_sql} "
+                        "WHERE session_id=? AND lifecycle='open'",
+                        (
+                            wake_int, wake_int, wake_int, content_bytes, wake_int,
+                            merged_route_json, target.session_id,
+                        ),
+                    )
+                    await tx.execute(
+                        f"INSERT INTO {self.q} ("
+                        "session_id,item_id,inbox_version,kind,priority,wake,status,"
+                        "reply_to_session_id,reply_result_kind,content_json,content_bytes,"
+                        "meta_json,request_hash,result_kind,created_at,expires_at) "
+                        f"VALUES (?,?,?,?,?,?,'pending',?,?,?,?,?,?,?,{now_sql},?)",
+                        (
+                            target.session_id, ref.message_id, new_ver, kind, priority,
+                            wake_int, reply_to_sid, reply_rk, content, content_bytes,
+                            meta_json, digest, result_kind, deadline_ms,
+                        ),
+                    )
+                    return Receipt(ref, target, ref.message_id, True, "accepted", None, "not_needed"), need_wake
+            if need_reopen:
+                return await self._accept_reopen_closed_child(
+                    target, ref, digest, content, meta_json, content_bytes,
+                    actor=actor, priority=priority, deadline_ms=deadline_ms,
+                    kind=kind, result_kind=result_kind, wake_int=wake_int,
+                    limit=limit, reply_to_sid=reply_to_sid, reply_rk=reply_rk,
+                    public=public, reply_route=reply_route, sync_wait_patch=sync_wait_patch,
+                )
+        except RuntimeRequestError:
+            raise
+        except (Exception, asyncio.CancelledError) as exc:
+            raise StoreError(ref) from exc
+        raise RuntimeRequestError("session_closed")
+
     async def _accept_reopen_closed_child(
         self, target, ref, digest, content, meta, content_bytes, *,
         actor, priority, deadline_ms, kind, result_kind, wake_int, limit,
         reply_to_sid, reply_rk, public: bool = True,
+        reply_route: Mapping[str, Any] | None = None,
+        sync_wait_patch: Mapping[str, Any] | None = None,
     ) -> tuple[Receipt, bool]:
         """Atomically consume 1 rewake_quota to reopen a soft-closed child agent (Design 291 Stage D).
 
@@ -2153,19 +2435,41 @@ class RuntimeInputStore:
                         prev_exec = str(locked["execution_state"])
                         new_ver = int(locked["inbox_version"]) + 1
                         need_wake = (wake_int == 1 and prev_exec == "idle")
-                        await tx.execute(
-                            f"UPDATE {self.s} SET "
-                            "inbox_version=inbox_version+1,"
-                            "wake_inbox_seq=wake_inbox_seq+?,"
-                            "cancel_by=CASE WHEN execution_state='idle' AND ?=1 THEN NULL ELSE cancel_by END,"
-                            "wake_pending_count=wake_pending_count+?,"
-                            "pending_count=pending_count+1,"
-                            "pending_bytes=pending_bytes+?,"
-                            "execution_state=CASE WHEN execution_state='idle' AND ?=1 THEN 'queued' ELSE execution_state END,"
-                            f"updated_at={now_sql} "
-                            "WHERE session_id=? AND lifecycle='open'",
-                            (wake_int, wake_int, wake_int, content_bytes, wake_int, target.session_id),
-                        )
+                        if sync_wait_patch is not None:
+                            _, merged_open_route = await self._merge_sync_wait_into_route_tx(
+                                tx, target.session_id, locked["result_route_json"],
+                                sync_wait_patch, reply_route, ref,
+                                exec_state=str(locked["execution_state"]),
+                                send_index=int(locked["send_index"]),
+                            )
+                            await tx.execute(
+                                f"UPDATE {self.s} SET "
+                                "inbox_version=inbox_version+1,"
+                                "wake_inbox_seq=wake_inbox_seq+?,"
+                                "cancel_by=CASE WHEN execution_state='idle' AND ?=1 THEN NULL ELSE cancel_by END,"
+                                "wake_pending_count=wake_pending_count+?,"
+                                "pending_count=pending_count+1,"
+                                "pending_bytes=pending_bytes+?,"
+                                "execution_state=CASE WHEN execution_state='idle' AND ?=1 THEN 'queued' ELSE execution_state END,"
+                                "result_route_json=?,"
+                                f"updated_at={now_sql} "
+                                "WHERE session_id=? AND lifecycle='open'",
+                                (wake_int, wake_int, wake_int, content_bytes, wake_int, merged_open_route, target.session_id),
+                            )
+                        else:
+                            await tx.execute(
+                                f"UPDATE {self.s} SET "
+                                "inbox_version=inbox_version+1,"
+                                "wake_inbox_seq=wake_inbox_seq+?,"
+                                "cancel_by=CASE WHEN execution_state='idle' AND ?=1 THEN NULL ELSE cancel_by END,"
+                                "wake_pending_count=wake_pending_count+?,"
+                                "pending_count=pending_count+1,"
+                                "pending_bytes=pending_bytes+?,"
+                                "execution_state=CASE WHEN execution_state='idle' AND ?=1 THEN 'queued' ELSE execution_state END,"
+                                f"updated_at={now_sql} "
+                                "WHERE session_id=? AND lifecycle='open'",
+                                (wake_int, wake_int, wake_int, content_bytes, wake_int, target.session_id),
+                            )
                         await tx.execute(
                             f"INSERT INTO {self.q} ("
                             "session_id,item_id,inbox_version,kind,priority,wake,status,"
@@ -2203,14 +2507,22 @@ class RuntimeInputStore:
                     if parent_locked["lifecycle"] != "open":
                         raise RuntimeRequestError("session_closed")
 
-                    # 6. Decrement rewake_quota (delete key when 0).
+                    # 6. Decrement rewake_quota (delete key when 0) and merge sync_wait_patch if requested.
                     assert route is not None
                     new_quota = quota - 1
                     if new_quota <= 0:
                         route.pop("rewake_quota", None)
                     else:
                         route["rewake_quota"] = new_quota
-                    new_route_json = canonical(route)
+                    if sync_wait_patch is not None:
+                        _, new_route_json = await self._merge_sync_wait_into_route_tx(
+                            tx, target.session_id, canonical(route),
+                            sync_wait_patch, reply_route, ref,
+                            exec_state=str(locked["execution_state"]),
+                            send_index=int(locked["send_index"]),
+                        )
+                    else:
+                        new_route_json = canonical(route)
 
                     # 7. Promote next_descriptor_json ?? descriptor_json with lazy TTL pruning
                     # (never re-merging parentSubs so single-child unsubscribes never resurrect).
@@ -2357,6 +2669,7 @@ class RuntimeInputStore:
         kind: str = "user", result_kind: str | None = None, wake: bool = True,
         reply_route: dict | None = None, public: bool = True, can_execute=None,
         max_rounds: int | None = None,
+        sync_wait_patch: Mapping[str, Any] | None = None,
     ) -> tuple[Receipt, ClaimedBatch | None, bool]:
         """Fused 1-tx accept + claim when idle & empty inbox; transparent fallback to ``accept()``.
 
@@ -2372,6 +2685,16 @@ class RuntimeInputStore:
                 result_kind=result_kind, max_rounds=max_rounds,
             )
         )
+        if sync_wait_patch is not None:
+            return await self._accept_and_claim_with_sync_wait(
+                target, body, ref=ref, digest=digest, content=content, meta=meta,
+                content_bytes=content_bytes, wake_int=wake_int,
+                reply_to_sid=reply_to_sid, reply_rk=reply_rk, reply_route=reply_route,
+                actor=actor, node_id=node_id, boot_id=boot_id, ttl_s=ttl_s,
+                priority=priority, deadline_ms=deadline_ms, kind=kind,
+                result_kind=result_kind, public=public, can_execute=can_execute,
+                max_rounds=max_rounds, sync_wait_patch=sync_wait_patch,
+            )
         if not wake:
             receipt, need_wake = await self.accept(
                 target, body, message_id=message_id, actor=actor, priority=priority,
@@ -2575,6 +2898,181 @@ class RuntimeInputStore:
                     deadline_ms=deadline_ms, kind=kind, result_kind=result_kind,
                     wake=wake, reply_route=reply_route, public=public,
                     max_rounds=max_rounds, _with_activation=True,
+                )
+                return receipt, None, need_wake
+            except BaseException:
+                if registered_claims and self._on_local_claim_cancel is not None:
+                    self._on_local_claim_cancel(node_id, boot_id, registered_claims)
+                raise
+        except RuntimeRequestError:
+            raise
+        except (Exception, asyncio.CancelledError) as exc:
+            raise StoreError(ref) from exc
+
+    async def _accept_and_claim_with_sync_wait(
+        self, target, body, *, ref, digest, content, meta, content_bytes, wake_int,
+        reply_to_sid, reply_rk, reply_route, actor, node_id: str, boot_id: str,
+        ttl_s: float, priority: str, deadline_ms: int | None, kind: str,
+        result_kind: str | None, public: bool, can_execute, max_rounds: int | None,
+        sync_wait_patch: Mapping[str, Any],
+    ) -> tuple[Receipt, ClaimedBatch | None, bool]:
+        if wake_int == 0:
+            raise RuntimeRequestError("invalid_options", "sync_wait_patch requires wake=True")
+        now_sql = self._now_sql()
+        ttl_ms = int(ttl_s * 1000)
+        claim_started = time.monotonic()
+        registered_claims: list[tuple[str, int]] = []
+        try:
+            try:
+                async with self.db.transaction() as tx:
+                    try:
+                        srow = await self.db.dialect.lock_state(tx, self.s, target.session_id)
+                    except ValueError:
+                        raise _AcceptSlowPath("missing") from None
+                    if (
+                        srow["lifecycle"] != "open"
+                        or srow["execution_state"] != "idle"
+                        or int(srow["wake_pending_count"]) != 0
+                        or int(srow["pending_count"]) != 0
+                        or srow["pending_tool_seq"] is not None
+                        or content_bytes > self.inbox_byte_limit
+                    ):
+                        raise _AcceptSlowPath("not_idle_fast")
+                    await self._authorize_known(tx, target, actor, srow)
+                    db_now = await self._db_now(tx)
+                    if deadline_ms is not None and deadline_ms <= db_now:
+                        raise _AcceptSlowPath("deadline_expired")
+                    eff_desc_json = srow["next_descriptor_json"] or srow["descriptor_json"]
+                    eff_desc_hash = srow["next_descriptor_hash"] or srow["descriptor_hash"]
+                    descriptor = RuntimeDescriptor(**json.loads(eff_desc_json))
+                    if can_execute is not None and not can_execute(descriptor):
+                        raise _AcceptSlowPath("incapable")
+                    if public and reply_to_sid is not None:
+                        await self._validate_public_reply_route(
+                            tx, target, reply_to_sid, actor, target_row=srow,
+                        )
+                    ex = await tx.fetchone(
+                        f"SELECT 1 AS present FROM {self.q} WHERE session_id=? AND item_id=?",
+                        (target.session_id, ref.message_id),
+                    )
+                    if ex is not None:
+                        raise _AcceptSlowPath("duplicate")
+
+                    merged_route, merged_route_json = await self._merge_sync_wait_into_route_tx(
+                        tx, target.session_id, srow["result_route_json"],
+                        sync_wait_patch, reply_route, ref,
+                        exec_state=str(srow["execution_state"]),
+                        send_index=int(srow["send_index"]),
+                    )
+                    is_driver = srow["session_kind"] == "workflow_driver"
+                    new_owner_epoch = int(srow["owner_epoch"]) + 1
+                    send_idx = int(srow["send_index"]) + 1
+                    new_inbox_ver = int(srow["inbox_version"]) + 1
+                    new_wake_seq = int(srow["wake_inbox_seq"]) + 1
+                    user_seq = None if is_driver else int(srow["next_seq"])
+                    next_seq_val = int(srow["next_seq"]) if is_driver else int(srow["next_seq"]) + 1
+
+                    await tx.execute(
+                        f"UPDATE {self.s} SET "
+                        "execution_state='running',"
+                        "owner_node_id=?,owner_boot_id=?,"
+                        "owner_epoch=?,send_index=?,inbox_version=?,wake_inbox_seq=?,"
+                        "next_seq=?,"
+                        f"owner_lease_until_ms={now_sql}+?,"
+                        "wake_pending_count=0,pending_count=0,pending_bytes=0,"
+                        "cancel_by=NULL,cancel_reason=NULL,ready_item_json=NULL,"
+                        "result_route_json=?,"
+                        "descriptor_json=?,descriptor_hash=?,"
+                        "next_descriptor_json=NULL,next_descriptor_hash=NULL,"
+                        f"updated_at={now_sql} "
+                        "WHERE session_id=?",
+                        (
+                            node_id, boot_id, new_owner_epoch, send_idx, new_inbox_ver, new_wake_seq,
+                            next_seq_val, ttl_ms, merged_route_json, eff_desc_json, eff_desc_hash,
+                            target.session_id,
+                        ),
+                    )
+                    await tx.execute(
+                        f"INSERT INTO {self.q} ("
+                        "session_id,item_id,inbox_version,kind,priority,wake,status,"
+                        "reply_to_session_id,reply_result_kind,content_json,content_bytes,"
+                        "meta_json,request_hash,result_kind,created_at,expires_at,"
+                        "delivered_at,delivered_seq,delivered_send_index) "
+                        "VALUES (?,?,?,?,?,1,'delivered',?,?,?,?,?,?,?,"
+                        f"{now_sql},?,{now_sql},?,?)",
+                        (
+                            target.session_id, ref.message_id, new_inbox_ver, kind, priority,
+                            reply_to_sid, reply_rk, content, content_bytes,
+                            meta, digest, result_kind, deadline_ms, user_seq, send_idx,
+                        ),
+                    )
+                    merged = self.merge_batch([{
+                        "item_id": ref.message_id, "kind": kind,
+                        "priority": priority, "content_json": content,
+                    }])
+                    merged_json = canonical(merged)
+                    msg_meta = {"content_encoding": "json", "input_refs": [plain(ref)]}
+                    if not is_driver:
+                        await self._insert_message(
+                            tx, target.session_id, user_seq, "user", merged_json,
+                            msg_meta, send_idx, db_now,
+                        )
+                    user_row = StoredMessageRow(
+                        session_id=target.session_id, seq=user_seq or 0, role="user", name=None,
+                        content=merged_json, tool_calls=None, tool_call_id=None, round_index=0,
+                        state=MessageState.ACTIVE, meta=msg_meta, created_at=db_now,
+                        send_index=send_idx,
+                    )
+                    batch = ClaimedBatch(
+                        target=target,
+                        send_index=send_idx,
+                        message_seq=user_seq or 0,
+                        input_refs=(ref,),
+                        owner_epoch=new_owner_epoch,
+                        owner_node_id=node_id,
+                        owner_boot_id=boot_id,
+                        descriptor=descriptor,
+                        tenant_id=srow["tenant_id"],
+                        principal_id=srow["principal_id"],
+                        parent_session_id=srow["parent_session_id"],
+                        user_row=user_row,
+                        result_route=merged_route,
+                        session_updated_at=db_now,
+                        inbox_version=new_inbox_ver,
+                        background_version=int(srow["background_version"]),
+                        runtime_version=int(srow["runtime_version"]),
+                        wake_inbox_seq=new_wake_seq,
+                        cancel_seq=int(srow["cancel_seq"]),
+                        start_input_message_id=srow["start_input_message_id"],
+                        root_session_id=str(srow["root_session_id"]),
+                        depth=int(srow["depth"]),
+                        reply_to_session_id=reply_to_sid,
+                        claimed_at_mono=claim_started,
+                        reply_result_kind=reply_rk,
+                        reply_to_item_id=(ref.message_id if reply_to_sid is not None else None),
+                        fold_stats_json=srow["fold_stats_json"],
+                        max_rounds_override=max_rounds,
+                        descriptor_hash=str(eff_desc_hash or ""),
+                        absorbed_parent_msg_seq=(
+                            int(user_seq or 0)
+                            if (merged_route and not is_driver and _is_parent_agent_message(kind, ref.message_id))
+                            else 0
+                        ),
+                    )
+                    if self._on_local_claim is not None:
+                        registered_claims = [(target.session_id, batch.owner_epoch)]
+                        self._on_local_claim(node_id, boot_id, registered_claims)
+                receipt = Receipt(ref, target, ref.message_id, True, "accepted", send_idx, "not_needed")
+                return receipt, batch, False
+            except _AcceptSlowPath:
+                if registered_claims and self._on_local_claim_cancel is not None:
+                    self._on_local_claim_cancel(node_id, boot_id, registered_claims)
+                receipt, need_wake = await self._accept_with_sync_wait(
+                    target, ref, digest, content, meta, content_bytes,
+                    actor=actor, priority=priority, deadline_ms=deadline_ms,
+                    kind=kind, result_kind=result_kind, wake_int=wake_int,
+                    reply_to_sid=reply_to_sid, reply_rk=reply_rk, reply_route=reply_route,
+                    public=public, sync_wait_patch=sync_wait_patch,
                 )
                 return receipt, None, need_wake
             except BaseException:
@@ -3757,8 +4255,10 @@ class RuntimeInputStore:
         is_auto_close = bool(
             batch.descriptor.kind == "agent"
             and "workflow_node" not in _desc_cfg
-            and _child_spec_cfg is not None
-            and _child_spec_cfg.get("auto_close") is True
+            and (
+                (_child_spec_cfg is not None and _child_spec_cfg.get("auto_close") is True)
+                or _desc_cfg.get("auto_close") is True
+            )
         )
 
         # Compute effective next_seq before releasing the session row (so 1 UPDATE suffices!).
@@ -4504,8 +5004,93 @@ class RuntimeInputStore:
                 tx, (sid,), keep_after_delivery=keep_after_delivery,
             )
 
+        # Design 297 / Spec 08: Zero-DDL sync_wait suppression & six-part parent liveness guard.
+        # Guard 1: awaiting_continuation == True -> settled_ids = ∅ -> preserve route["sync_wait"].
+        # Guard 2: Normal async children lack route["sync_wait"] -> 0 extra SQL.
+        suppress_parent_delivery = False
+        if (
+            not awaiting_continuation
+            and not is_driver
+            and isinstance(route, dict)
+            and route.get("sync_wait") is not None
+        ):
+            sw = _parse_sync_wait_route(route.get("sync_wait"))
+            if sw is None:
+                route.pop("sync_wait", None)
+                route_dirty = True
+            else:
+                settled_ids = {ref.message_id for ref in consumed_refs} | set(deferred_waiting_ids)
+                if settle_chain_ids:
+                    settled_ids.update(settle_chain_ids)
+                elif settle_start_input and batch.start_input_message_id is not None:
+                    settled_ids.add(batch.start_input_message_id)
+
+                if sw["message_id"] in settled_ids:
+                    route.pop("sync_wait", None)
+                    route_dirty = True
+                    if (
+                        deliver_parent_sid is not None
+                        and deliver_res_kind == "agent_result"
+                        and not closed_raced
+                    ):
+                        # Deep-first lock order: child row is already held; lock parent row second.
+                        try:
+                            parent_locked = await self.db.dialect.lock_state(tx, self.s, deliver_parent_sid)
+                        except ValueError:
+                            parent_locked = None
+                        db_now_sw = database_now if database_now is not None else await self._db_now(tx)
+                        parent_alive = (
+                            parent_locked is not None
+                            and parent_locked["lifecycle"] == "open"
+                            and parent_locked["execution_state"] == "running"
+                            and int(parent_locked["owner_epoch"]) == sw["parent_owner_epoch"]
+                            and parent_locked["owner_lease_until_ms"] is not None
+                            and int(parent_locked["owner_lease_until_ms"]) > db_now_sw
+                            and int(parent_locked["cancel_seq"]) == sw["parent_cancel_seq"]
+                        )
+                        if parent_alive:
+                            suppress_parent_delivery = True
+                else:
+                    sw_row = await tx.fetchone(
+                        f"SELECT status, wake, terminal_status, delivered_send_index FROM {self.q} "
+                        "WHERE session_id=? AND item_id=?",
+                        (sid, sw["message_id"]),
+                    )
+                    sw_still_active = _is_qrow_active(
+                        sw_row, exec_state=next_state, send_index=int(batch.send_index),
+                    )
+                    if not sw_still_active:
+                        route.pop("sync_wait", None)
+                        route_dirty = True
+
         did_auto_close = False
-        if deliver_parent_sid is not None and deliver_res_kind is not None:
+        if suppress_parent_delivery and will_auto_close:
+            if isinstance(route, dict):
+                if unclosed_message_agent:
+                    route["rewake_quota"] = 1
+                    route_dirty = True
+                elif "rewake_quota" in route:
+                    route.pop("rewake_quota", None)
+                    route_dirty = True
+            if route_dirty and isinstance(route, dict):
+                ac_updated = await tx.execute(
+                    f"UPDATE {self.s} SET lifecycle='closed',result_route_json=?,updated_at={now_sql} "
+                    "WHERE session_id=? AND lifecycle='open' AND execution_state='idle' "
+                    "AND pending_count=0 AND wake_pending_count=0",
+                    (canonical(route), sid),
+                )
+                if ac_updated == 1:
+                    route_dirty = False
+            else:
+                ac_updated = await tx.execute(
+                    f"UPDATE {self.s} SET lifecycle='closed',updated_at={now_sql} "
+                    "WHERE session_id=? AND lifecycle='open' AND execution_state='idle' "
+                    "AND pending_count=0 AND wake_pending_count=0",
+                    (sid,),
+                )
+            if ac_updated == 1:
+                did_auto_close = True
+        elif deliver_parent_sid is not None and deliver_res_kind is not None and not suppress_parent_delivery:
             child_wake = 0 if (effective_cancel_by == "subtree" or subtree_raced) else 1
             route_final_text = final_text
             route_structured = structured_output
@@ -10588,3 +11173,254 @@ class RuntimeInputStore:
             ))
             next_cursor = (row["done_at"], row["id"])
         return packets, next_cursor
+
+    # ── Design 297 / Spec 08: Zero-DDL sync_wait attach & atomic async demotion ──
+
+    async def attach_sync_wait(
+        self,
+        child_target: TargetRef,
+        *,
+        actor,
+        parent_target: TargetRef,
+        parent_owner_epoch: int,
+        parent_cancel_seq: int,
+    ) -> AttachSyncWaitResult:
+        """Atomically attach ``sync_wait`` to a child's latest active waking input,
+        or return its latest settled result if already idle/terminal.
+        """
+        self.check_store(child_target)
+        self.check_store(parent_target)
+        now_sql = self._now_sql()
+        for attempt in range(4):
+            try:
+                async with self.db.transaction() as tx:
+                    try:
+                        child_row = await self.db.dialect.lock_state(tx, self.s, child_target.session_id)
+                    except ValueError:
+                        raise RuntimeRequestError("not_found") from None
+                    await self._authorize_known(tx, child_target, actor, child_row)
+
+                    exec_state = str(child_row["execution_state"])
+                    cur_si = int(child_row["send_index"])
+                    # Exclude passive wake=0 pending rows AND already-completed delivered rows (Python 0-UPDATE fast path).
+                    active_row = await tx.fetchone(
+                        f"SELECT item_id FROM {self.q} "
+                        "WHERE session_id=? AND terminal_status IS NULL AND ("
+                        "status='waiting_continuation' "
+                        "OR (status='pending' AND wake=1) "
+                        "OR (status='delivered' AND ?='running' AND delivered_send_index=?)"
+                        ") ORDER BY id DESC LIMIT 1",
+                        (child_target.session_id, exec_state, cur_si),
+                    )
+                    if active_row is not None:
+                        item_id = str(active_row["item_id"])
+                        input_ref = InputRef(child_target.store_id, child_target.session_id, item_id)
+                        _, route_json = await self._merge_sync_wait_into_route_tx(
+                            tx,
+                            child_target.session_id,
+                            child_row["result_route_json"],
+                            {
+                                "message_id": item_id,
+                                "parent_owner_epoch": int(parent_owner_epoch),
+                                "parent_cancel_seq": int(parent_cancel_seq),
+                            },
+                            {"target": parent_target, "result_kind": "agent_result"},
+                            input_ref,
+                            exec_state=exec_state,
+                            send_index=cur_si,
+                        )
+                        await tx.execute(
+                            f"UPDATE {self.s} SET result_route_json=?,updated_at={now_sql} WHERE session_id=?",
+                            (route_json, child_target.session_id),
+                        )
+                        return AttachSyncWaitResult(
+                            already_settled=False,
+                            input_ref=input_ref,
+                            latest_result=None,
+                            parent_has_unconsumed_result=False,
+                            state=exec_state,
+                            lifecycle=str(child_row["lifecycle"]),
+                            send_index=cur_si,
+                        )
+
+                    # Already settled: query latest delivered/terminal round (exclude pending/void,
+                    # include both terminal_status IS NOT NULL and Python's 0-UPDATE completed delivered rows).
+                    last_row = await tx.fetchone(
+                        f"SELECT item_id, result_send_index, delivered_send_index FROM {self.q} "
+                        "WHERE session_id=? AND status='delivered' AND ("
+                        "terminal_status IS NOT NULL "
+                        "OR (delivered_send_index IS NOT NULL AND delivered_send_index<=? "
+                        "AND NOT (?='running' AND delivered_send_index=?))"
+                        ") ORDER BY id DESC LIMIT 1",
+                        (child_target.session_id, cur_si, exec_state, cur_si),
+                    )
+                    latest_result: Result | None = None
+                    parent_has_unconsumed = False
+                    if last_row is not None:
+                        last_ref = InputRef(
+                            child_target.store_id, child_target.session_id, str(last_row["item_id"]),
+                        )
+                        rstate, _ = await self._result_state(
+                            tx, last_ref, child_target, actor, follow_continuation=True,
+                        )
+                        latest_result = rstate.result
+                        route = _parse_route_dict(child_row["result_route_json"])
+                        raw_ir = route.get("input_ref") if route else None
+                        res_si = (
+                            latest_result.send_index
+                            if latest_result is not None and latest_result.send_index is not None
+                            else (
+                                int(last_row["result_send_index"])
+                                if last_row["result_send_index"] is not None
+                                else (
+                                    int(last_row["delivered_send_index"])
+                                    if last_row["delivered_send_index"] is not None
+                                    else None
+                                )
+                            )
+                        )
+                        if isinstance(raw_ir, Mapping) and res_si is not None:
+                            route_ir = InputRef(
+                                str(raw_ir["store_id"]),
+                                str(raw_ir["session_id"]),
+                                str(raw_ir["message_id"]),
+                            )
+                            res_mid = result_message_id(child_target, route_ir, res_si, "agent_result")
+                            p_res = await tx.fetchone(
+                                f"SELECT 1 AS present FROM {self.q} "
+                                "WHERE session_id=? AND item_id=? AND status='pending' LIMIT 1",
+                                (parent_target.session_id, res_mid),
+                            )
+                            parent_has_unconsumed = p_res is not None
+
+                    return AttachSyncWaitResult(
+                        already_settled=True,
+                        input_ref=latest_result.input_ref if latest_result is not None else None,
+                        latest_result=latest_result,
+                        parent_has_unconsumed_result=parent_has_unconsumed,
+                        state=str(child_row["execution_state"]),
+                        lifecycle=str(child_row["lifecycle"]),
+                        send_index=int(child_row["send_index"]),
+                    )
+            except (RuntimeRequestError, SessionLeaseLost):
+                raise
+            except Exception as exc:
+                if attempt < 3 and _is_deadlock(self._dialect, exc):
+                    await asyncio.sleep(0.005 * (attempt + 1))
+                    continue
+                raise
+        raise RuntimeRequestError("store_commit_unknown", "attach_sync_wait retry exhausted")
+
+    async def promote_sync_wait_to_async(
+        self,
+        child_target: TargetRef,
+        *,
+        actor,
+        expected_message_id: str,
+        parent_target: TargetRef | None = None,
+    ) -> PromoteSyncWaitResult:
+        """Atomically demote a synchronous waiter back to async delivery (deep-first lock order).
+
+        - Branch A (``terminal_status IS NOT NULL``, covering all 4 Schema 18 terminal states):
+          returns ``PromoteSyncWaitResult(promoted=False, settled_result=...)``.
+        - Branch B (still active): clears ``sync_wait`` (if matching ``expected_message_id``),
+          marks non-root parent's ``has_async_waits=True``, and returns ``promoted=True``.
+        """
+        self.check_store(child_target)
+        if parent_target is not None:
+            self.check_store(parent_target)
+        now_sql = self._now_sql()
+        expected_ref = InputRef(child_target.store_id, child_target.session_id, expected_message_id)
+
+        for attempt in range(4):
+            try:
+                async with self.db.transaction() as tx:
+                    # 1. Deep-first lock order: ALWAYS lock child row FIRST.
+                    try:
+                        child_row = await self.db.dialect.lock_state(tx, self.s, child_target.session_id)
+                    except ValueError:
+                        raise RuntimeRequestError("not_found") from None
+                    await self._authorize_known(tx, child_target, actor, child_row)
+
+                    exec_state = str(child_row["execution_state"])
+                    cur_si = int(child_row["send_index"])
+                    q_row = await tx.fetchone(
+                        f"SELECT status, terminal_status, delivered_send_index FROM {self.q} "
+                        "WHERE session_id=? AND item_id=?",
+                        (child_target.session_id, expected_message_id),
+                    )
+                    if _is_qrow_terminal(q_row, exec_state=exec_state, send_index=cur_si):
+                        # Branch A: already settled in microsecond race window (all 4 terminal states + completed fast path).
+                        # Clean any lingering matching sync_wait (e.g. reclaimed 'interrupted' or cancelled 'void' input)
+                        # so a subsequent async send in the same parent turn is never blocked by stale sync_wait (P1-1).
+                        route_a = _parse_route_dict(child_row["result_route_json"])
+                        if route_a is not None:
+                            cur_sw_a = _parse_sync_wait_route(route_a.get("sync_wait"))
+                            if cur_sw_a is not None and cur_sw_a["message_id"] == expected_message_id:
+                                route_a.pop("sync_wait", None)
+                                await tx.execute(
+                                    f"UPDATE {self.s} SET result_route_json=?,updated_at={now_sql} "
+                                    "WHERE session_id=?",
+                                    (canonical(route_a), child_target.session_id),
+                                )
+                        rstate, _ = await self._result_state(
+                            tx, expected_ref, child_target, actor, follow_continuation=True,
+                        )
+                        return PromoteSyncWaitResult(
+                            promoted=False,
+                            settled_result=rstate.result,
+                            state=exec_state,
+                            send_index=cur_si,
+                        )
+
+                    # Branch B: still active -> clear matching sync_wait.
+                    route = _parse_route_dict(child_row["result_route_json"])
+                    if route is not None:
+                        cur_sw = _parse_sync_wait_route(route.get("sync_wait"))
+                        if cur_sw is not None and cur_sw["message_id"] == expected_message_id:
+                            route.pop("sync_wait", None)
+                            await tx.execute(
+                                f"UPDATE {self.s} SET result_route_json=?,updated_at={now_sql} "
+                                "WHERE session_id=?",
+                                (canonical(route), child_target.session_id),
+                            )
+
+                    # 2. Lock parent row SECOND (strictly deep-first, deadlock-free) only if needed.
+                    eff_parent_sid = (
+                        parent_target.session_id
+                        if parent_target is not None
+                        else (str(child_row["parent_session_id"]) if child_row["parent_session_id"] else None)
+                    )
+                    if eff_parent_sid:
+                        try:
+                            parent_row = await self.db.dialect.lock_state(tx, self.s, eff_parent_sid)
+                        except ValueError:
+                            parent_row = None
+                        if (
+                            parent_row is not None
+                            and parent_row["parent_session_id"] is not None
+                            and parent_row["result_route_json"]
+                        ):
+                            p_route = _parse_route_dict(parent_row["result_route_json"])
+                            if p_route is not None and not p_route.get("has_async_waits"):
+                                p_route["has_async_waits"] = True
+                                await tx.execute(
+                                    f"UPDATE {self.s} SET result_route_json=?,updated_at={now_sql} "
+                                    "WHERE session_id=?",
+                                    (canonical(p_route), eff_parent_sid),
+                                )
+
+                    return PromoteSyncWaitResult(
+                        promoted=True,
+                        settled_result=None,
+                        state=str(child_row["execution_state"]),
+                        send_index=int(child_row["send_index"]),
+                    )
+            except (RuntimeRequestError, SessionLeaseLost):
+                raise
+            except Exception as exc:
+                if attempt < 3 and _is_deadlock(self._dialect, exc):
+                    await asyncio.sleep(0.005 * (attempt + 1))
+                    continue
+                raise
+        raise RuntimeRequestError("store_commit_unknown", "promote_sync_wait_to_async retry exhausted")

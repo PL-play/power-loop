@@ -32,6 +32,10 @@ class HookPoint(str, Enum):
     SESSION_TAKEOVER = "session_takeover"
     TURN_REPAIR = "turn_repair"
     RESULT_UNDELIVERABLE = "result_undeliverable"
+    SUBAGENT_BEFORE_SPAWN = "subagent.before_spawn"
+    SUBAGENT_SPAWNED = "subagent.spawned"
+    SUBAGENT_SETTLED = "subagent.settled"
+    SUBAGENT_SIGNALED = "subagent.signaled"
 
 
 class HookDirective(str, Enum):

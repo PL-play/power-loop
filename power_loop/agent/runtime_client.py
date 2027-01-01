@@ -102,6 +102,7 @@ class RuntimeClient:
     async def send(
         self, target, body, *, message_id, actor, priority="normal",
         deadline_ms=None, wake=True, kind="user", reply_route=None,
+        sync_wait_patch=None,
     ) -> Receipt:
         """Accept an input: idle starts a new round, busy joins the next loop boundary.
 
@@ -129,11 +130,13 @@ class RuntimeClient:
                     ttl_s=worker.runtime.session_lease_ttl_s,
                     priority=priority, deadline_ms=deadline_ms, wake=wake,
                     kind=kind, reply_route=reply_route, can_execute=worker._capable,
+                    sync_wait_patch=sync_wait_patch,
                 )
             else:
                 receipt, activate = await self.inputs.accept(
                     target, body, message_id=message_id, actor=actor, priority=priority,
                     deadline_ms=deadline_ms, wake=wake, kind=kind, reply_route=reply_route,
+                    sync_wait_patch=sync_wait_patch,
                     _with_activation=True,
                 )
             if batch is not None:

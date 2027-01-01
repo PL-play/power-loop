@@ -341,3 +341,64 @@ class MemoryRecalledCtx(BaseHookCtx):
     recalled: list[dict[str, Any]] = field(default_factory=list)
     session_id: str | None = None
     budget_tokens: int = 1500
+
+
+# ── Subagent lifecycle (Design 297 / Spec 08) ──
+
+
+@dataclass
+class SubagentBeforeSpawnCtx(BaseHookCtx):
+    """Context for :pyattr:`HookPoint.SUBAGENT_BEFORE_SPAWN`.
+
+    Handlers may mutate ``descriptor`` (e.g. stamp ``host_context``/``config``)
+    or set ``directive = HookDirective.SKIP`` with ``reject_reason`` to refuse spawn.
+    """
+
+    parent_session_id: str = ""
+    role: str | None = None
+    name: str | None = None
+    read_only: bool = False
+    mode: str = "sync"
+    descriptor: Any = None
+    task: str = ""
+    reject_reason: str | None = None
+
+
+@dataclass
+class SubagentSpawnedCtx(BaseHookCtx):
+    """Context for :pyattr:`HookPoint.SUBAGENT_SPAWNED` (observation)."""
+
+    parent_session_id: str = ""
+    child_session_id: str = ""
+    name: str | None = None
+    role: str | None = None
+    mode: str = "sync"
+    depth: int = 1
+    read_only: bool = False
+    newly_created: bool = True
+
+
+@dataclass
+class SubagentSettledCtx(BaseHookCtx):
+    """Context for :pyattr:`HookPoint.SUBAGENT_SETTLED` (observation)."""
+
+    parent_session_id: str = ""
+    child_session_id: str = ""
+    name: str | None = None
+    role: str | None = None
+    status: str = ""
+    degraded_to_bg: bool = False
+    duration_ms: int = 0
+    rounds: int = 0
+    error_code: str | None = None
+
+
+@dataclass
+class SubagentSignaledCtx(BaseHookCtx):
+    """Context for :pyattr:`HookPoint.SUBAGENT_SIGNALED` (observation)."""
+
+    action: str = "send"  # "send" | "steer" | "kill"
+    from_session_id: str = ""
+    to_session_id: str = ""
+    target_name: str | None = None
+    mode: str | None = None

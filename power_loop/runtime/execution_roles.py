@@ -155,6 +155,7 @@ def role_tools(
         if (
             contract.key == "sdk.subagent"
             or "subagent_spawn" in contract.capabilities
+            or "subagent_manage" in contract.capabilities
         ) and eff_depth >= eff_max:
             continue
         result.append(name)

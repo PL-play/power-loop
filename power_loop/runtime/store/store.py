@@ -2388,8 +2388,8 @@ class SessionStore:
         cleaned = key.strip()
         if not cleaned:
             return ""
-        if len(cleaned) > 64 or any(c in cleaned for c in ("\n", "\r", "\x00")):
-            raise ValueError("note key must be <= 64 single-line characters")
+        if len(cleaned) > 100 or any(c in cleaned for c in ("\n", "\r", "\x00")):
+            raise ValueError("note key must be <= 100 single-line characters")
         return cleaned
 
     _NOTE_UNSET = object()

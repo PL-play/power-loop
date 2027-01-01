@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import inspect
 from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Set as AbstractSet
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -57,10 +58,44 @@ class ResolvedAgentDefinition:
     temperature: float | None = None
     model: str | None = None
     reason: bool | None = None
+    reasoning_effort: str | None = None
+    read_only: bool = False
     lifecycle: str = "linked"
     aliases: tuple[str, ...] | list[str] = ()
     metadata: dict[str, Any] = field(default_factory=dict)
     descriptor: Any = None
+
+
+@dataclass(frozen=True)
+class SubagentRoleSummary:
+    """Compact summary entry returned by :meth:`DefinitionCatalog.list` and ``roles()``."""
+
+    name: str
+    description: str | None = None
+    read_only: bool | None = None
+    model: str | None = None
+    aliases: tuple[str, ...] = ()
+
+
+CatalogDefinitionLookup = Callable[
+    [DefinitionLookupContext],
+    Awaitable[ResolvedAgentDefinition | None] | ResolvedAgentDefinition | None,
+]
+
+
+@dataclass(frozen=True)
+class DefinitionCatalog:
+    """Host-injected catalog of pre-defined subagent roles with strict 3-state allowlist.
+
+    ``allowed_definitions`` semantics:
+    - ``None``: unrestricted (all roles in catalog permitted).
+    - empty set (``len == 0``): forbids ALL ``--role`` pre-defined roles.
+    - non-empty set: strict allowlist of permitted role names.
+    """
+
+    resolve: CatalogDefinitionLookup
+    list: Callable[..., Awaitable[Sequence[SubagentRoleSummary]] | Sequence[SubagentRoleSummary]] | None = None
+    allowed_definitions: AbstractSet[str] | None = None
 
 
 DefinitionLookup = Callable[
@@ -254,9 +289,12 @@ def merge_resolved_definition(
 
 
 __all__ = [
+    "CatalogDefinitionLookup",
+    "DefinitionCatalog",
     "DefinitionLookup",
     "DefinitionLookupContext",
     "ResolvedAgentDefinition",
+    "SubagentRoleSummary",
     "invoke_definition_lookup",
     "merge_resolved_definition",
     "resolve_definition_lookup",

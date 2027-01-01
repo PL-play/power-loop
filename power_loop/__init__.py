@@ -194,6 +194,10 @@ from power_loop.contracts.hook_contexts import (
     RoundStartCtx,
     SessionEndCtx,
     SessionStartCtx,
+    SubagentBeforeSpawnCtx,
+    SubagentSettledCtx,
+    SubagentSignaledCtx,
+    SubagentSpawnedCtx,
     TimerFireCtx,
     ToolAfterCtx,
     ToolBeforeCtx,
@@ -231,10 +235,27 @@ from power_loop.runtime.blackboard import (
 )
 from power_loop.runtime.budget import estimate_text_tokens, estimate_tokens, trim_history
 from power_loop.runtime.cancellation import CancellationLike, CancellationToken
+from power_loop.runtime.cli_kit import (
+    CliAppSpec,
+    CliFlagSpec,
+    CliSubcommandSpec,
+    ParsedCliFlags,
+    VirtualCliError,
+    parse_subcommand_flags,
+    render_app_help,
+    render_subcommand_help,
+    resolve_subcommand,
+    strip_cli_prefix,
+    suggest_closest,
+    tokenize_virtual_cli,
+)
 from power_loop.runtime.definition_lookup import (
+    CatalogDefinitionLookup,
+    DefinitionCatalog,
     DefinitionLookup,
     DefinitionLookupContext,
     ResolvedAgentDefinition,
+    SubagentRoleSummary,
     merge_resolved_definition,
 )
 from power_loop.runtime.env import RuntimeEnv, RuntimeEnvError, runtime_env_context
@@ -339,6 +360,25 @@ from power_loop.runtime.structured import (
     StructuredOutputError,
     StructuredOutputSpec,
     parse_structured,
+)
+from power_loop.runtime.subagent_cli import (
+    AGENT_CTL_APP_SPEC,
+    AGENT_CTL_DEFINITION,
+    LEAF_AGENT_CTL_APP_SPEC,
+    LEAF_AGENT_CTL_DEFINITION,
+    create_subagent_cli_tool,
+    execute_subagent_cli,
+    wrap_leaf_agent_cli_handler,
+)
+from power_loop.runtime.subagent_manager import (
+    AdHocCeiling,
+    ReadOnlyPolicy,
+    SubagentManager,
+    create_subagent_manager,
+)
+from power_loop.runtime.subagent_tools import (
+    SubagentToolset,
+    create_subagent_tools,
 )
 from power_loop.runtime.timer_backend import (
     StoreTimerBackend,
@@ -656,6 +696,16 @@ __all__ += [
     "FileRootKind", "ResolvedFileTarget", "FileStat", "DirEntry",
     "is_local_file_backend", "lexical_canonicalize_path", "lexical_resolve_target", "target_to_logical_path",
     "AttachmentReader",
+    # Design 297 / Spec 08: Unified SubagentManager, cli_kit & dual shells
+    "SubagentBeforeSpawnCtx", "SubagentSpawnedCtx", "SubagentSettledCtx", "SubagentSignaledCtx",
+    "CatalogDefinitionLookup", "DefinitionCatalog", "SubagentRoleSummary",
+    "AdHocCeiling", "ReadOnlyPolicy", "SubagentManager", "create_subagent_manager",
+    "SubagentToolset", "create_subagent_tools",
+    "AGENT_CTL_APP_SPEC", "AGENT_CTL_DEFINITION", "LEAF_AGENT_CTL_APP_SPEC", "LEAF_AGENT_CTL_DEFINITION",
+    "create_subagent_cli_tool", "execute_subagent_cli", "wrap_leaf_agent_cli_handler",
+    "CliAppSpec", "CliFlagSpec", "CliSubcommandSpec", "ParsedCliFlags", "VirtualCliError",
+    "tokenize_virtual_cli", "parse_subcommand_flags", "resolve_subcommand",
+    "strip_cli_prefix", "suggest_closest", "render_app_help", "render_subcommand_help",
 ]
 
 # Session-native public row/enumeration contracts.

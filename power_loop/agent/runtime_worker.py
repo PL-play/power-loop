@@ -258,6 +258,8 @@ class _SessionExecution:
         self.tool_evt_tasks: set[asyncio.Task] = set()
         self.tool_evt_counts: dict[str, int] = {}
         self.messaged_targets: set[str] = set()
+        self.hooks = None
+        self.runtime_env = None
         self.output: asyncio.Queue = asyncio.Queue(maxsize=256)
         option_values = descriptor.config.get("child_options", descriptor.config)
         self.options = RequestOptions(**{
@@ -290,6 +292,9 @@ class _SessionExecution:
             cancel_token=self.stop, host_context=self.descriptor.host_context,
             send_index=self.batch.send_index,
             parent_session_id=self.parent_session_id,
+            cancel_seq=self.batch.cancel_seq,
+            hooks=self.hooks,
+            runtime_env=self.runtime_env,
         )
 
 
@@ -2174,6 +2179,8 @@ class RuntimeWorker:
                     batch = None
                     return
                 self._clear_build_backoff(sid)
+                ctx.hooks = env.hooks
+                ctx.runtime_env = env.runtime_env
                 # The worker runs each session in a fresh context; honor the factory's
                 # runtime_env (workspace/home/sandbox) so file-backed tools such as
                 # workflow logs/export resolve paths inside this session's execution.
@@ -2212,6 +2219,34 @@ class RuntimeWorker:
                                 max_agent_depth=eff_max_depth,
                             )
                         )
+                        if eff_depth >= eff_max_depth:
+                            from power_loop.runtime.subagent_cli import (
+                                LEAF_AGENT_CTL_DEFINITION,
+                                wrap_leaf_agent_cli_handler,
+                            )
+                            from power_loop.runtime.tool_contracts import (
+                                FunctionRuntimeTool,
+                                ToolRuntimeContract,
+                                has_capability,
+                            )
+
+                            for t_name in list(env.tool_registry.names()):
+                                reg_tool = env.tool_registry.get(t_name)
+                                if reg_tool is not None and has_capability(reg_tool, "subagent_cli"):
+                                    if t_name != LEAF_AGENT_CTL_DEFINITION.name:
+                                        env.tool_registry.unregister(t_name)
+                                    wrapped = FunctionRuntimeTool(
+                                        wrap_leaf_agent_cli_handler(reg_tool.handler),
+                                        ToolRuntimeContract(
+                                            "sdk.subagent_cli_leaf",
+                                            allowed_roles=("main", "subagent"),
+                                            capabilities=("subagent_cli", "subagent_message"),
+                                            background_allowed=False,
+                                        ),
+                                    )
+                                    env.tool_registry.register(
+                                        LEAF_AGENT_CTL_DEFINITION, wrapped, overwrite=True,
+                                    )
                         tools_filtered = True
                 effective_tools = (
                     (frozenset(env.tool_registry.names()) if env.tool_registry is not None else frozenset())
@@ -2638,10 +2673,16 @@ class RuntimeWorker:
         overrides = {}
         option_values = descriptor.config.get("child_options", descriptor.config)
         for field_name in ("model", "temperature", "max_tokens", "max_rounds", "max_tokens_per_run",
-                           "system_prompt", "response_format", "reason"):
+                           "system_prompt", "response_format", "reason", "reasoning_effort"):
             value = option_values.get(field_name)
             if value is not None:
-                overrides[field_name] = value
+                if field_name == "reasoning_effort":
+                    from power_loop._vendor.llm_client.thinking_control import normalize_reasoning_effort
+                    norm = normalize_reasoning_effort(value)
+                    if norm is not None:
+                        overrides[field_name] = norm
+                else:
+                    overrides[field_name] = value
         overrides["delegation_policy"] = (
             config.delegation_policy
             if config.delegation_policy in ("single_level", "bounded_depth")

@@ -34,6 +34,10 @@ class ExecutionContext:
     #: session.
     send_index: int | None = None
     parent_session_id: str | None = None
+    #: Design 297 / Spec 08: turn-frozen cancel_seq, turn-scoped hooks, and runtime_env.
+    cancel_seq: int = 0
+    hooks: object = None
+    runtime_env: object = None
 
 
 _CURRENT_EXECUTION = ContextVar("power_loop_execution_context", default=None)

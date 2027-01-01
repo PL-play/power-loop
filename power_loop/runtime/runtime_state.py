@@ -22,6 +22,9 @@ class ToolRuntimeContext:
     config: Any | None
     assistant_seq: int | None = None
     tool_call_id: str | None = None
+    cancel_seq: int | None = None
+    hooks: Any | None = None
+    runtime_env: Any | None = None
 
     @property
     def has_session_store(self) -> bool:
@@ -35,6 +38,8 @@ def get_tool_runtime_context(*, required: bool = False) -> ToolRuntimeContext:
     Pass ``required=True`` to raise a clear error instead.
     """
     from power_loop.core.agent_context import get_current_loop, get_session_id
+    from power_loop.core.execution_context import get_execution_context
+    from power_loop.runtime.env import get_runtime_env
 
     loop = get_current_loop()
     session_id = get_session_id()
@@ -42,8 +47,35 @@ def get_tool_runtime_context(*, required: bool = False) -> ToolRuntimeContext:
     config = getattr(loop, "config", None) if loop is not None else None
     from power_loop.runtime.invocation import current_invocation
     assistant_seq, tool_call_id = current_invocation(session_id)
-    ctx = ToolRuntimeContext(session_id=session_id, store=store, loop=loop, config=config,
-                             assistant_seq=assistant_seq, tool_call_id=tool_call_id)
+    exec_ctx = get_execution_context(required=False)
+    cancel_seq: int | None = None
+    hooks: Any | None = getattr(loop, "hooks", None) if loop is not None else None
+    runtime_env: Any | None = None
+    if exec_ctx is not None and (session_id is None or exec_ctx.session_id == session_id):
+        cancel_seq = getattr(exec_ctx, "cancel_seq", None)
+        if getattr(exec_ctx, "hooks", None) is not None:
+            hooks = exec_ctx.hooks
+        if getattr(exec_ctx, "runtime_env", None) is not None:
+            runtime_env = exec_ctx.runtime_env
+    if runtime_env is None:
+        cur_env = get_runtime_env()
+        if cur_env is not None and (
+            cur_env.workspace_dir is not None
+            or cur_env.file_backend is not None
+            or cur_env.read_only_roots
+        ):
+            runtime_env = cur_env
+    ctx = ToolRuntimeContext(
+        session_id=session_id,
+        store=store,
+        loop=loop,
+        config=config,
+        assistant_seq=assistant_seq,
+        tool_call_id=tool_call_id,
+        cancel_seq=cancel_seq,
+        hooks=hooks,
+        runtime_env=runtime_env,
+    )
     if required and not ctx.has_session_store:
         raise RuntimeError("No active StatefulAgentLoop session/store is available for this tool call.")
     return ctx
