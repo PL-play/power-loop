@@ -236,8 +236,8 @@ def build_workflow_graph_summary(spec: WorkflowSpec) -> dict[str, Any]:
                 kids.append(node.default)
 
         children: list[dict[str, Any]] = []
-        for k in kids:
-            walked = _walk(k, depth + 1)
+        for child_node in kids:
+            walked = _walk(child_node, depth + 1)
             if walked is not None:
                 children.append(walked)
                 if len(children) >= 24:
@@ -554,11 +554,8 @@ def _format_compact_outcome(
         or (run_doc.get("status") if isinstance(run_doc, Mapping) else None)
         or "unknown"
     )
-    raw_results = (
-        wf_data.get("results")
-        if isinstance(wf_data, Mapping) and isinstance(wf_data.get("results"), Mapping)
-        else {}
-    )
+    raw_results_obj = wf_data.get("results") if isinstance(wf_data, Mapping) else None
+    raw_results: Mapping[str, Any] = raw_results_obj if isinstance(raw_results_obj, Mapping) else {}
     compact_results: dict[str, dict[str, Any]] = {}
     for k, v in raw_results.items():
         if not isinstance(v, Mapping):
@@ -2533,22 +2530,26 @@ class WorkflowManager:
                 child_sids=tuple(a.driver_sid for a in attached),
                 cancel_token=cancel_token,
             ):
-                tasks = [asyncio.create_task(_wait_one_any(a)) for a in attached]
+                any_tasks: list[asyncio.Task[tuple[str, _AttachedItem, Result | None]]] = [
+                    asyncio.create_task(_wait_one_any(a)) for a in attached
+                ]
                 try:
-                    done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
-                    for t in pending:
-                        t.cancel()
-                    if pending:
-                        await asyncio.gather(*pending, return_exceptions=True)
-                    for t in done:
-                        kind, it, res = t.result()
+                    any_done, any_pending = await asyncio.wait(
+                        any_tasks, return_when=asyncio.FIRST_COMPLETED
+                    )
+                    for pending_t in any_pending:
+                        pending_t.cancel()
+                    if any_pending:
+                        await asyncio.gather(*any_pending, return_exceptions=True)
+                    for done_t in any_done:
+                        kind, it, res = done_t.result()
                         if kind == "settled" and res is not None and winner is None:
                             winner = (it, res)
                 except BaseException:
-                    for t in tasks:
-                        if not t.done():
-                            t.cancel()
-                    await asyncio.gather(*tasks, return_exceptions=True)
+                    for any_t in any_tasks:
+                        if not any_t.done():
+                            any_t.cancel()
+                    await asyncio.gather(*any_tasks, return_exceptions=True)
                     raise
         except BaseException as exc:
             if not isinstance(

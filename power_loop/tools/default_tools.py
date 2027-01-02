@@ -272,10 +272,10 @@ def _read_text(fp: Path, *, max_bytes: int | None = TEXT_FILE_MAX_BYTES) -> str:
         raise FileNotFoundError(fp)
     if fp.is_dir():
         raise IsADirectoryError(fp)
-    st = fp.stat()
-    if not stat.S_ISREG(st.st_mode):
+    local_st = fp.stat()
+    if not stat.S_ISREG(local_st.st_mode):
         raise ValueError(f"Refusing to read non-regular file as text: {_display_path(fp)}")
-    size = st.st_size
+    size = local_st.st_size
     if max_bytes is not None and size > max_bytes:
         raise ValueError(
             f"File is too large to read as text ({size} bytes > {max_bytes} bytes): {_display_path(fp)}. "
@@ -1053,19 +1053,19 @@ def _list_directory(dp: Path, limit: int = 200) -> str:
             lines.append(f"  ... and {len(entries) - limit} more entries")
         return "\n".join(lines)
 
-    entries = sorted(dp.iterdir(), key=lambda p: (not p.is_dir(), p.name.lower()))
+    local_entries = sorted(dp.iterdir(), key=lambda p: (not p.is_dir(), p.name.lower()))
     lines = [f"Directory: {_display_path(dp)}/"]
-    for entry in entries[:limit]:
-        prefix = "d " if entry.is_dir() else "f "
+    for local_entry in local_entries[:limit]:
+        prefix = "d " if local_entry.is_dir() else "f "
         size = ""
-        if entry.is_file():
+        if local_entry.is_file():
             try:
-                size = f" ({entry.stat().st_size} bytes)"
+                size = f" ({local_entry.stat().st_size} bytes)"
             except OSError:
                 size = " (size unavailable)"
-        lines.append(f"  {prefix}{entry.name}{size}")
-    if len(entries) > limit:
-        lines.append(f"  ... and {len(entries) - limit} more entries")
+        lines.append(f"  {prefix}{local_entry.name}{size}")
+    if len(local_entries) > limit:
+        lines.append(f"  ... and {len(local_entries) - limit} more entries")
     return "\n".join(lines)
 
 

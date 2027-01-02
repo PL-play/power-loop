@@ -10,7 +10,7 @@ import pytest
 
 from power_loop import LLMResponse, LLMService
 from power_loop.agent.runtime import ExecutionEnvironment, RegistryRuntimeFactory, Runtime
-from power_loop.agent.runtime_types import RuntimeDescriptor, TargetRef, TrustedActor
+from power_loop.agent.runtime_types import RuntimeDescriptor, TrustedActor
 from power_loop.agent.types import AgentLoopConfig
 from power_loop.contracts.errors import CompactionFailed
 from power_loop.contracts.hooks import HookDirective, HookPoint

@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Awaitable, Callable, Mapping, Sequence
-from typing import Any
+from typing import Any, Literal
 
 from power_loop.agent.runtime_types import RuntimeRequestError
 from power_loop.contracts.tools import ToolDefinition
@@ -298,7 +298,7 @@ async def execute_subagent_cli(
         raw_mode = parsed.flags.get("--mode", "any" if raw_any else "all")
         if raw_mode not in ("all", "any"):
             raise VirtualCliError("invalid_flag_value", f"agent_ctl wait: --mode must be 'all' or 'any' (got '{raw_mode}').")
-        eff_wait_mode = "any" if (raw_any or raw_mode == "any") else "all"
+        eff_wait_mode: Literal["all", "any"] = "any" if (raw_any or raw_mode == "any") else "all"
         raw_timeout = parsed.flags.get("--timeout")
         return _format_cli_output(
             await manager.wait(

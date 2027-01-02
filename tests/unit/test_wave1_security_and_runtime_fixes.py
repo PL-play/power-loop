@@ -13,7 +13,6 @@ from power_loop.agent.runtime import ExecutionEnvironment, RegistryRuntimeFactor
 from power_loop.agent.runtime_types import (
     RuntimeDescriptor,
     RuntimeRequestError,
-    TargetRef,
     TrustedActor,
 )
 from power_loop.agent.stateful_loop import StatefulAgentLoop

@@ -15,7 +15,6 @@ import pytest
 from power_loop.agent.runtime_store import (
     RuntimeDescriptor,
     RuntimeInputStore,
-    TargetRef,
 )
 from power_loop.agent.runtime_types import MessageRef, TrustedActor
 from power_loop.cli import inspect_store

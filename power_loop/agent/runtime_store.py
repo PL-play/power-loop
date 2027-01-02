@@ -11498,7 +11498,9 @@ class RuntimeInputStore:
                                 else None
                             )
                         if eff_deliver_ref is not None and res_si is not None:
-                            res_mid = result_message_id(child_target, eff_deliver_ref, res_si, route_rk)
+                            res_mid = result_message_id(
+                                child_target, eff_deliver_ref, res_si, cast(Any, route_rk),
+                            )
                             p_res = await tx.fetchone(
                                 f"SELECT 1 AS present FROM {self.q} "
                                 "WHERE session_id=? AND item_id=? AND status='pending' LIMIT 1",

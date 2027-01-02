@@ -16,12 +16,12 @@ import logging
 import os
 import re
 import secrets
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, cast
 
 from power_loop._vendor.llm_client.thinking_control import normalize_reasoning_effort
 from power_loop.agent.runtime_store import _is_qrow_active, now_ms
@@ -1084,8 +1084,8 @@ class SubagentManager:
                         max_agent_depth=parent_max_depth,
                     )
                 )
-                if asyncio.iscoroutine(cand) or hasattr(cand, "__await__"):
-                    cand = await cand
+                if asyncio.iscoroutine(cand) or isinstance(cand, Awaitable):
+                    cand = await cast(Awaitable[Any], cand)
                 if isinstance(cand, ResolvedAgentDefinition):
                     resolved = cand
             except RuntimeRequestError as exc:
@@ -1302,6 +1302,7 @@ class SubagentManager:
                 if isinstance(system_prompt, str) and system_prompt.strip()
                 else ((ceiling.system_prompt or "").strip() or None if ceiling else None)
             )
+            eff_max_rounds: int | None
             if isinstance(max_rounds, int) and not isinstance(max_rounds, bool) and max_rounds > 0:
                 eff_max_rounds = (
                     min(max_rounds, ceiling.max_rounds)
@@ -2420,10 +2421,10 @@ class SubagentManager:
             ):
                 task_to_item: dict[asyncio.Task[Result], _Attached] = {}
                 for item in attached:
-                    t = asyncio.create_task(
+                    wait_task: asyncio.Task[Result] = asyncio.create_task(
                         self.runtime.client.wait(item.input_ref, actor=actor, deadline_ms=deadline_ms)
                     )
-                    task_to_item[t] = item
+                    task_to_item[wait_task] = item
                 cancellable = cancel_token is not None and not getattr(cancel_token, "is_never", False)
                 stop_task: asyncio.Task[Any] | None = (
                     asyncio.create_task(cancel_token.wait()) if cancellable else None
@@ -2435,19 +2436,19 @@ class SubagentManager:
                     done, pending = await asyncio.wait(wait_set, return_when=asyncio.FIRST_COMPLETED)
                     if stop_task is not None and (stop_task in done or cancel_token.is_cancelled()):
                         raise CancellationRequested(getattr(cancel_token, "reason", None) or "cancelled")
-                    for dt in done:
-                        if dt is stop_task:
+                    for done_task in done:
+                        if done_task is stop_task:
                             continue
                         try:
-                            res_val = dt.result()
+                            res_val = done_task.result()
                             if winner is None:
-                                winner = (task_to_item[dt], res_val)
+                                winner = (task_to_item[done_task], res_val)
                         except WaitTimeout:
                             pass
                 finally:
-                    for t in task_to_item:
-                        if not t.done():
-                            t.cancel()
+                    for pending_task in task_to_item:
+                        if not pending_task.done():
+                            pending_task.cancel()
                     if stop_task is not None and not stop_task.done():
                         stop_task.cancel()
                     await asyncio.gather(

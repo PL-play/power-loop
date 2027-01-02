@@ -5,7 +5,20 @@ This project follows Semantic Versioning and implements **Schema 18 + Protocol 4
 
 ## [Unreleased]
 
+## [14.19.0] - 2027-01-02
+
 ### Added
+- **Unified Subagent Engine (`SubagentManager`) & Dual Surfaces (`2+1` JSON / `agent_ctl` Virtual CLI)**:
+  - Protocol-agnostic `SubagentManager` (Spec 08) implementing 7 lifecycle primitives (`roles`, `run`, `send`, `ps`, `logs`, `wait`, `kill`), unified distributed routing, zero-DDL `sync_wait` suppression with atomic `promote_sync_wait_to_async` timeout promotion, ref-counted `suspend_execution_slot`, strict monotonic read-only inheritance, 3-state `allowed_definitions`, per-parent spawn mutex, post-commit LRU cleanup via `inputs.close()`, and SQL-level `lifecycle='open'` filtering.
+  - Compact `2+1` JSON tools (`spawn_agent`, `message_agent`, `manage_agents`) and in-process virtual CLI `agent_ctl({ command, input? })` on shared `cli_kit` (zero shell execution, built-in `--help` & typo hints, depth-trimmed `LEAF_AGENT_CTL_DEFINITION`).
+  - Four subagent lifecycle hook points (`SUBAGENT_BEFORE_SPAWN`, `SUBAGENT_SPAWNED`, `SUBAGENT_SETTLED`, `SUBAGENT_SIGNALED`), with legacy `create_spawn_agent_tool` preserved for backward compatibility.
+- **Unified Workflow Engine (`WorkflowManager`) & Dual Surfaces (`2+1` JSON / `workflow_ctl` Virtual CLI)**:
+  - Protocol-agnostic `WorkflowManager` (Spec 09) implementing 9 primitives (`templates`, `syntax`, `check`, `run`, `send`, `ps`, `logs`, `wait`, `kill`), template allowlisting, workspace/inline YAML execution, strict fail-closed ceilings (`tool_exclude`, `allowed_skills`, `stop_at_remaining_pct`, depth limits), and single-transaction `resume_run` with structured `resume_meta`.
+  - Compact `2+1` JSON tools (`run_workflow`, `message_workflow`, `manage_workflows`) and in-process virtual CLI `workflow_ctl({ command, input? })` supporting multi-line YAML via `input` and explicit `--bg=false`.
+  - Zero-DDL `workflow_driver` / `workflow_result` `sync_wait` suppression, continuation-chain-aware `attach_sync_wait`, single-source `RuntimeWorker` `on_workflow_driver_settled` terminal callback, leaf-node `awaited` priority handoff in `DurableExecutor`, and four workflow lifecycle hook points (`WORKFLOW_BEFORE_RUN`, `WORKFLOW_STARTED`, `WORKFLOW_SETTLED`, `WORKFLOW_SIGNALED`), with legacy `register_workflow_tool(s)` and `STABLE_API` preserved unchanged.
+- **Pluggable `FileBackend`, Async Multimodal Attachments & `on_before_final` Hook**:
+  - Multi-root `FileBackend` abstraction (Spec 07, default `LocalFileBackend`) wired across built-in filesystem/search tools, skills loader, and workflow facade for stateless/remote-sandbox hosts.
+  - Async `AttachmentReader` multimodal loading and `ExecutionEnvironment.on_before_final` lifecycle hook invoked before lease release.
 - `StatefulAgentLoop.open(...)` one-line async context manager and `Result.session_id` for 15-line quickstart ergonomics.
 - Read-only operational CLI `power-loop inspect` (`python -m power_loop inspect`) for inspecting SQLite / PostgreSQL 16 / MySQL 8.4 session trees, leases, timers, pending inbox items, and per-session details (`--json`, strictly `SchemaPolicy.VERIFY`).
 - Real PostgreSQL 16 & MySQL 8.4 CI job (`db-conformance`) in GitHub Actions.
@@ -13,10 +26,12 @@ This project follows Semantic Versioning and implements **Schema 18 + Protocol 4
 - Real OS `SIGKILL` cross-language crash takeover demo (`examples/46_cross_lang_crash_takeover.py`) and reproducible SQL budget & durable throughput benchmark (`python -m bench.sql_budget`).
 
 ### Changed
-- Repository hygiene cleanup: consolidated development onto `main`, removed internal design/history notes and personal tool artifacts, renamed internal-numbered examples (`timers_durable.py`, `runtime_single_process.py`, `runtime_shared_workers.py`), and added GitHub issue/PR templates.
+- Repository hygiene cleanup: consolidated development onto `main`, neutralized built-in tool descriptions, removed internal design/history notes and personal tool artifacts, renamed internal-numbered examples (`timers_durable.py`, `runtime_single_process.py`, `runtime_shared_workers.py`), added GitHub issue/PR templates, and synced `spec` submodule (Specs 07–09).
 
 ### Fixed
+- Comprehensive runtime security, storage, cancellation/recovery, pipeline, and CLI hardening across SQLite, PostgreSQL 16, and MySQL 8.4 with zero hot-path SQL budget regressions (`test_send_sql_profile.py`).
 - `multimodal._check_regular_file`: evaluate `MAX_ATTACHMENT_BYTES` dynamically at call time rather than binding at function definition time (fixes size enforcement in environments without Pillow).
+- Resolved all `ruff` and `mypy` strict checks across the package.
 
 ## [14.18.0] - 2026-12-29
 

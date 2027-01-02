@@ -453,12 +453,24 @@ async def execute_workflow_cli(
             )
         return _format_cli_output(manager.syntax(), hints)
 
+    def _flag_str(name: str) -> str | None:
+        v = parsed.flags.get(name)
+        return v if isinstance(v, str) else None
+
+    def _flag_bool(name: str) -> bool | None:
+        v = parsed.flags.get(name)
+        return v if isinstance(v, bool) else None
+
+    def _flag_str_list(name: str) -> list[str] | None:
+        v = parsed.flags.get(name)
+        return v if isinstance(v, list) else None
+
     if sub.name == "check":
         tpl, fpath, ytext, inp = _extract_source_from_flags(
             parsed.flags, parsed.positionals, extra_input
         )
         args_obj = _parse_arg_pairs(parsed.flags.get("--arg"), "check")
-        path_opt = parsed.flags.get("--path") if isinstance(parsed.flags.get("--path"), list) else None
+        path_opt = _flag_str_list("--path")
         return _format_cli_output(
             await manager.check(
                 template=tpl,
@@ -476,7 +488,7 @@ async def execute_workflow_cli(
             parsed.flags, parsed.positionals, extra_input
         )
         args_obj = _parse_arg_pairs(parsed.flags.get("--arg"), "run")
-        path_opt = parsed.flags.get("--path") if isinstance(parsed.flags.get("--path"), list) else None
+        path_opt = _flag_str_list("--path")
         raw_timeout = parsed.flags.get("--timeout")
         return _format_cli_output(
             await manager.run(
@@ -486,13 +498,9 @@ async def execute_workflow_cli(
                 args=args_obj,
                 input=inp,
                 path=path_opt,
-                background=(
-                    parsed.flags.get("--bg")
-                    if isinstance(parsed.flags.get("--bg"), bool)
-                    else None
-                ),
+                background=_flag_bool("--bg"),
                 timeout_s=raw_timeout if isinstance(raw_timeout, (int, float)) else None,
-                note=parsed.flags.get("--note") if isinstance(parsed.flags.get("--note"), str) else None,
+                note=_flag_str("--note"),
             ),
             hints,
         )
@@ -519,27 +527,19 @@ async def execute_workflow_cli(
                 run_id=run_id,
                 node=node,
                 message=msg,
-                node_session_id=(
-                    parsed.flags.get("--node-session")
-                    if isinstance(parsed.flags.get("--node-session"), str)
-                    else None
-                ),
+                node_session_id=_flag_str("--node-session"),
                 steer=parsed.flags.get("--steer") is True,
-                background=(
-                    parsed.flags.get("--bg")
-                    if isinstance(parsed.flags.get("--bg"), bool)
-                    else None
-                ),
+                background=_flag_bool("--bg"),
                 timeout_s=raw_timeout if isinstance(raw_timeout, (int, float)) else None,
             ),
             hints,
         )
 
     if sub.name == "ps":
-        run_id = parsed.positionals[0].strip() if parsed.positionals else None
+        run_id_opt = parsed.positionals[0].strip() if parsed.positionals else None
         return _format_cli_output(
             await manager.ps(
-                run_id=run_id or None,
+                run_id=run_id_opt or None,
                 all=parsed.flags.get("--all") is True,
             ),
             hints,
@@ -547,13 +547,9 @@ async def execute_workflow_cli(
 
     if sub.name == "logs":
         run_id = parsed.positionals[0].strip() if len(parsed.positionals) >= 1 else ""
-        node = parsed.positionals[1].strip() if len(parsed.positionals) >= 2 else None
-        node_sid = (
-            parsed.flags.get("--node-session")
-            if isinstance(parsed.flags.get("--node-session"), str)
-            else None
-        )
-        if not run_id or (not node and not node_sid):
+        node_opt = parsed.positionals[1].strip() if len(parsed.positionals) >= 2 else None
+        node_sid = _flag_str("--node-session")
+        if not run_id or (not node_opt and not node_sid):
             raise VirtualCliError(
                 "missing_args",
                 "workflow_ctl logs requires <run_id> <node> (or --node-session <sid>). Run 'logs --help'.",
@@ -562,14 +558,10 @@ async def execute_workflow_cli(
         return _format_cli_output(
             await manager.logs(
                 run_id=run_id,
-                node=node or None,
+                node=node_opt or None,
                 node_session_id=node_sid,
                 tail=int(raw_tail) if isinstance(raw_tail, (int, float)) else 15,
-                export_file=(
-                    parsed.flags.get("--export-file")
-                    if isinstance(parsed.flags.get("--export-file"), str)
-                    else None
-                ),
+                export_file=_flag_str("--export-file"),
             ),
             hints,
         )
@@ -596,17 +588,9 @@ async def execute_workflow_cli(
         return _format_cli_output(
             await manager.kill(
                 run_id=run_id,
-                node=parsed.flags.get("--node") if isinstance(parsed.flags.get("--node"), str) else None,
-                node_session_id=(
-                    parsed.flags.get("--node-session")
-                    if isinstance(parsed.flags.get("--node-session"), str)
-                    else None
-                ),
-                reason=(
-                    parsed.flags.get("--reason")
-                    if isinstance(parsed.flags.get("--reason"), str)
-                    else None
-                ),
+                node=_flag_str("--node"),
+                node_session_id=_flag_str("--node-session"),
+                reason=_flag_str("--reason"),
             ),
             hints,
         )

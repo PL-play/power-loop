@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Literal
 
 from power_loop.agent.runtime_types import RuntimeRequestError
 from power_loop.contracts.tools import ToolDefinition
@@ -281,7 +281,7 @@ def create_subagent_tools(
                 isinstance(raw_target, (list, tuple)) and len(raw_target) == 0
             ):
                 raw_target = "all"
-            wait_mode = "any" if kwargs.get("mode") == "any" else "all"
+            wait_mode: Literal["all", "any"] = "any" if kwargs.get("mode") == "any" else "all"
             return _json_out(
                 await manager.wait(
                     targets=raw_target,

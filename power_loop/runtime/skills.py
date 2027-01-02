@@ -166,16 +166,18 @@ class SkillLoader:
         if _yaml is None or len(raw_fm) > 65536:
             return {}, body
         try:
-            class _SafeNoAliasLoader(_yaml.SafeLoader):
+            yaml_mod: Any = _yaml
+
+            class _SafeNoAliasLoader(yaml_mod.SafeLoader):
                 def compose_node(self, parent: Any, index: Any) -> Any:
-                    if self.check_event(_yaml.AliasEvent):
-                        raise _yaml.composer.ComposerError(
+                    if self.check_event(yaml_mod.AliasEvent):
+                        raise yaml_mod.composer.ComposerError(
                             None, None, "YAML aliases are not allowed in skill frontmatter",
                             self.peek_event().start_mark,
                         )
                     return super().compose_node(parent, index)
 
-            meta = _yaml.load(raw_fm, Loader=_SafeNoAliasLoader)
+            meta = yaml_mod.load(raw_fm, Loader=_SafeNoAliasLoader)
             if not isinstance(meta, dict):
                 meta = {}
         except Exception:
