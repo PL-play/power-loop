@@ -2233,7 +2233,11 @@ class RuntimeInputStore:
             raise RuntimeRequestError("session_closed")
         if deadline_ms is not None and deadline_ms <= int(diag["db_now"]):
             raise RuntimeRequestError("deadline_expired")
-        if is_deep_ancestor:
+        has_capacity = (
+            int(diag["pending_count"]) < limit
+            and int(diag["pending_bytes"]) + content_bytes <= self.inbox_byte_limit
+        )
+        if is_deep_ancestor or has_capacity:
             pi = self._p_int()
             try:
                 async with self.db.transaction() as tx:
@@ -2261,6 +2265,16 @@ class RuntimeInputStore:
                             ),
                         )
                         if rc == 0:
+                            st = await tx.fetchone(
+                                f"SELECT lifecycle FROM {self.s} WHERE session_id=?",
+                                (target.session_id,),
+                            )
+                            if st is None:
+                                raise RuntimeRequestError("not_found")
+                            if st["lifecycle"] == "suspended":
+                                raise RuntimeRequestError("session_suspended")
+                            if st["lifecycle"] != "open":
+                                raise RuntimeRequestError("session_closed")
                             raise CapacityError()
                         new_ver, need_wake = packed >> 1, bool(packed & 1)
                     else:
@@ -2285,6 +2299,16 @@ class RuntimeInputStore:
                             ),
                         )
                         if row is None:
+                            st = await tx.fetchone(
+                                f"SELECT lifecycle FROM {self.s} WHERE session_id=?",
+                                (target.session_id,),
+                            )
+                            if st is None:
+                                raise RuntimeRequestError("not_found")
+                            if st["lifecycle"] == "suspended":
+                                raise RuntimeRequestError("session_suspended")
+                            if st["lifecycle"] != "open":
+                                raise RuntimeRequestError("session_closed")
                             raise CapacityError()
                         new_ver = int(row["inbox_version"])
                         need_wake = (
